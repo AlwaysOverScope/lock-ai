@@ -404,8 +404,8 @@ pub fn bootstrap(pid1_mode: bool) -> io::Result<InitRuntime> {
     SHUTDOWN_WAKEUP_WRITE_FD.store(shutdown_write.as_raw_fd(), Ordering::SeqCst);
 
     unsafe {
-        signal(SIGTERM, handle_sigterm as usize);
-        signal(SIGINT, handle_sigterm as usize);
+        signal(SIGTERM, handle_sigterm as *const () as usize);
+        signal(SIGINT, handle_sigterm as *const () as usize);
     }
 
     let (sigchld_write, reaper_thread) = if pid1_mode {
@@ -414,7 +414,7 @@ pub fn bootstrap(pid1_mode: bool) -> io::Result<InitRuntime> {
         REAPER_ACTIVE.store(true, Ordering::SeqCst);
 
         unsafe {
-            signal(SIGCHLD, handle_sigchld as usize);
+            signal(SIGCHLD, handle_sigchld as *const () as usize);
         }
 
         let shutdown_poll_fd = shutdown_read.try_clone()?;

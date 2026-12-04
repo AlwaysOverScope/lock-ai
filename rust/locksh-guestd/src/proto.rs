@@ -139,15 +139,14 @@ pub fn base64_encode(input: &[u8]) -> String {
         return String::new();
     }
     let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
-    let mut chunks = input.chunks_exact(3);
-    for chunk in &mut chunks {
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
         let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
         out.push(B64_ENCODE[((n >> 18) & 0x3F) as usize]);
         out.push(B64_ENCODE[((n >> 12) & 0x3F) as usize]);
         out.push(B64_ENCODE[((n >> 6) & 0x3F) as usize]);
         out.push(B64_ENCODE[(n & 0x3F) as usize]);
     }
-    let rem = chunks.remainder();
     match rem.len() {
         1 => {
             let n = (rem[0] as u32) << 16;
@@ -194,7 +193,7 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, ProtoError> {
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
     let total_chunks = bytes.len() / 4;
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = idx + 1 == total_chunks;
         let a = b64_val(chunk[0])
             .ok_or_else(|| ProtoError(format!("invalid base64 character {:?}", chunk[0] as char)))?;
