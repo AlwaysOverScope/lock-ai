@@ -1,0 +1,166 @@
+# lock-ai Real LLM Coding Agent Team Policy (Credential-Masking Proxy Preset)
+#
+# Ready-to-use least-privilege policy for running real LLM coding agents
+# (Claude Code, OpenAI Codex, Aider, or custom Anthropic/OpenAI SDK agents)
+# inside a single shared locked-down sandbox.
+#
+# Security Posture:
+#   - ZERO direct internet (direct_internet: false -> kernel --unshare-net + seccomp)
+#   - All LLM API calls flow through the trusted host broker / egress proxy
+#   - Real API keys NEVER enter the sandbox:
+#       * Set ANTHROPIC_API_KEY / OPENAI_API_KEY on the trusted host running `lockai daemon`
+#       * Inside the sandbox, agents use placeholder tokens:
+#           ANTHROPIC_API_KEY=LOCKAI_SECRET_ANTHROPIC_KEY
+#           OPENAI_API_KEY=LOCKAI_SECRET_OPENAI_KEY
+#       * The host broker injects the real headers ONLY on api.anthropic.com / api.openai.com
+#         and redacts any accidental secret echo from all responses and headers
+#   - Curated read-only (GET) developer docs allowlist (pkg.go.dev, docs.rs, pypi.org)
+#   - Git pushes restricted strictly to agent/* and feat/* branches (main/master/release/* denied)
+#     and gated behind live operator approval alongside artifact export
+#   - Per-session role overrides enforce least privilege across planner, coder, and reviewer
+
+version: v1
+name: agent-team-proxy
+default_action: deny
+
+filesystem:
+  read_only_paths:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+  read_write_paths:
+    - /workspace
+    - /tmp
+  deny_paths:
+    - ~/.ssh
+    - ~/.aws
+    - ~/.gnupg
+    - ~/.kube
+    - /etc/shadow
+    - /etc/sudoers
+    - /root
+    - /var/run/docker.sock
+  allow_host_export: true
+  export_dir: /var/lib/lockai/exports
+
+network:
+  direct_internet: false
+  rate_limit_per_min: 120
+  allow_domains:
+    - domain: api.anthropic.com
+      methods:
+        - POST
+      max_body_bytes: 10485760
+      inject_secrets:
+        - anthropic-api-key
+    - domain: api.openai.com
+      methods:
+        - POST
+      max_body_bytes: 10485760
+      inject_secrets:
+        - openai-api-key
+    - domain: pkg.go.dev
+      methods:
+        - GET
+      max_body_bytes: 5242880
+    - domain: docs.rs
+      methods:
+        - GET
+      max_body_bytes: 5242880
+    - domain: pypi.org
+      methods:
+        - GET
+      max_body_bytes: 5242880
+  deny_domains:
+    - 169.254.169.254
+    - metadata.google.internal
+    - metadata.azure.com
+    - localhost
+    - 127.0.0.1
+
+capabilities:
+  allow:
+    - bus.*
+    - session.*
+    - request.*
+    - web.fetch
+    - git.status
+    - git.diff
+    - git.patch
+    - emit.response
+  deny:
+    - web.delete
+  require_approval:
+    - git.push
+    - export.artifact
+  max_concurrent: 8
+
+git:
+  allow_fetch: true
+  allow_push: true
+  allowed_remotes:
+    - origin
+  allowed_branches:
+    - agent/*
+    - feat/*
+  denied_branches:
+    - main
+    - master
+    - release/*
+
+secrets:
+  - name: anthropic-api-key
+    placeholder: LOCKAI_SECRET_ANTHROPIC_KEY
+    env_var: ANTHROPIC_API_KEY
+    allowed_domains:
+      - api.anthropic.com
+    header_name: x-api-key
+    header_prefix: ""
+  - name: openai-api-key
+    placeholder: LOCKAI_SECRET_OPENAI_KEY
+    env_var: OPENAI_API_KEY
+    allowed_domains:
+      - api.openai.com
+    header_name: Authorization
+    header_prefix: "Bearer "
+
+resources:
+  max_cpus: 4
+  memory_mb: 4096
+  max_processes: 256
+  max_disk_mb: 8192
+  session_timeout_sec: 7200
+
+session_overrides:
+  planner:
+    read_only_workspace: true
+    allow_capabilities:
+      - web.fetch
+      - git.status
+      - git.diff
+      - emit.response
+    deny_capabilities:
+      - git.push
+      - export.artifact
+  coder:
+    read_only_workspace: false
+    allow_capabilities:
+      - web.fetch
+      - git.status
+      - git.diff
+      - git.patch
+      - git.push
+      - export.artifact
+      - emit.response
+  reviewer:
+    read_only_workspace: true
+    allow_capabilities:
+      - web.fetch
+      - git.status
+      - git.diff
+      - git.patch
+      - emit.response
+    deny_capabilities:
+      - git.push
+      - export.artifact

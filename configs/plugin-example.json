@@ -1,0 +1,35 @@
+{
+  "id": "external-repo-tools",
+  "name": "External Repo DevOps & Request Bridge",
+  "version": "1.0.0",
+  "kind": "http",
+  "endpoint": "http://127.0.0.1:7810",
+  "auth_token": "",
+  "timeout_ms": 15000,
+  "enabled": true,
+  "handles_requests": [
+    "feature",
+    "tool",
+    "permission"
+  ],
+  "tools": [
+    {
+      "name": "repo.issue_create",
+      "category": "plugin",
+      "description": "Create an issue in the external engineering repository.",
+      "args_hint": "{\"title\":\"string\",\"body\":\"string\",\"labels\":[\"agent-request\"]}",
+      "metadata": {
+        "source_repo": "external-devops-tools"
+      }
+    },
+    {
+      "name": "repo.ci_status",
+      "category": "plugin",
+      "description": "Fetch CI workflow run status for a branch or commit SHA.",
+      "args_hint": "{\"branch\":\"feat/example\",\"sha\":\"optional\"}",
+      "metadata": {
+        "source_repo": "external-devops-tools"
+      }
+    }
+  ]
+}

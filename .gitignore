@@ -1,0 +1,6 @@
+bin/
+.lockai-state/
+rust/locksh-shim/target/
+rust/locksh-guestd/target/
+*.sock
+*.jsonl

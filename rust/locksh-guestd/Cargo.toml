@@ -1,0 +1,22 @@
+[package]
+name = "locksh-guestd"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust MicroVM PID 1 and AF_VSOCK guest PTY exec daemon for lock-ai Firecracker/QEMU MicroVMs"
+
+[lib]
+name = "locksh_guestd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "locksh-guestd"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

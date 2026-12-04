@@ -1,0 +1,78 @@
+# lock-ai Default Zero-Trust Least-Privilege Policy
+#
+# Posture:
+#   - Default deny for all external access, capabilities, and host paths
+#   - Direct internet disabled (no NIC / isolated network namespace)
+#   - Only intra-sandbox collaboration (bus.*), session introspection (session.*),
+#     and structured host/plugin requests (request.*) are enabled by default
+#   - Sensitive host credentials and container sockets explicitly denied
+#   - Git push disabled; agents must request temporary grants or human approval
+
+version: v1
+name: default-least-privilege
+default_action: deny
+
+filesystem:
+  read_only_paths:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+  read_write_paths:
+    - /workspace
+    - /tmp
+  deny_paths:
+    - ~/.ssh
+    - ~/.aws
+    - ~/.gnupg
+    - ~/.kube
+    - /etc/shadow
+    - /etc/sudoers
+    - /root
+    - /var/run/docker.sock
+  allow_host_export: false
+  export_dir: ""
+
+network:
+  direct_internet: false
+  allow_domains: []
+  deny_domains:
+    - 169.254.169.254
+    - metadata.google.internal
+    - metadata.azure.com
+    - localhost
+    - 127.0.0.1
+  rate_limit_per_min: 30
+
+capabilities:
+  allow:
+    - bus.*
+    - session.*
+    - request.*
+  deny:
+    - web.*
+    - git.push
+    - export.*
+    - plugin.*
+  require_approval:
+    - git.push
+    - export.artifact
+  max_concurrent: 4
+
+git:
+  allow_fetch: false
+  allow_push: false
+  allowed_remotes: []
+  allowed_branches: []
+  denied_branches:
+    - main
+    - master
+
+secrets: []
+
+resources:
+  max_cpus: 2
+  memory_mb: 2048
+  max_processes: 128
+  max_disk_mb: 4096
+  session_timeout_sec: 3600

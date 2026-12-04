@@ -1,0 +1,136 @@
+# lock-ai Multi-Agent Software Development Policy
+#
+# Posture:
+#   - Direct internet remains DISABLED (all egress flows through the host broker)
+#   - Read-only (GET) access to curated developer documentation & API domains
+#   - Host-side secret masking: agents reference LOCKAI_SECRET_GITHUB_TOKEN, while
+#     the trusted host broker injects the real GITHUB_TOKEN ONLY to api.github.com
+#   - Git pushes restricted strictly to feat/* and agent/* branches (main/master denied)
+#   - Per-session role overrides enforce least privilege across planner, coder, reviewer
+
+version: v1
+name: dev-project-multi-agent
+default_action: deny
+
+filesystem:
+  read_only_paths:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+  read_write_paths:
+    - /workspace
+    - /tmp
+  deny_paths:
+    - ~/.ssh
+    - ~/.aws
+    - ~/.gnupg
+    - ~/.kube
+    - /etc/shadow
+    - /etc/sudoers
+    - /root
+    - /var/run/docker.sock
+  allow_host_export: true
+  export_dir: /var/lib/lockai/exports
+
+network:
+  direct_internet: false
+  rate_limit_per_min: 60
+  allow_domains:
+    - domain: api.github.com
+      methods:
+        - GET
+      max_body_bytes: 5242880
+      inject_secrets:
+        - GITHUB_TOKEN
+    - domain: pkg.go.dev
+      methods:
+        - GET
+      max_body_bytes: 5242880
+    - domain: docs.rs
+      methods:
+        - GET
+      max_body_bytes: 5242880
+    - domain: pypi.org
+      methods:
+        - GET
+      max_body_bytes: 5242880
+  deny_domains:
+    - 169.254.169.254
+    - metadata.google.internal
+    - metadata.azure.com
+    - localhost
+    - 127.0.0.1
+
+capabilities:
+  allow:
+    - bus.*
+    - session.*
+    - request.*
+    - git.status
+    - git.diff
+  deny:
+    - web.post
+    - web.delete
+  require_approval:
+    - plugin.*
+  max_concurrent: 8
+
+git:
+  allow_fetch: true
+  allow_push: true
+  allowed_remotes:
+    - origin
+  allowed_branches:
+    - feat/*
+    - agent/*
+  denied_branches:
+    - main
+    - master
+
+secrets:
+  - name: GITHUB_TOKEN
+    placeholder: LOCKAI_SECRET_GITHUB_TOKEN
+    env_var: GITHUB_TOKEN
+    allowed_domains:
+      - api.github.com
+    header_name: Authorization
+    header_prefix: "Bearer "
+
+resources:
+  max_cpus: 4
+  memory_mb: 4096
+  max_processes: 256
+  max_disk_mb: 8192
+  session_timeout_sec: 7200
+
+session_overrides:
+  planner:
+    read_only_workspace: true
+    allow_capabilities:
+      - web.fetch
+      - git.status
+      - git.diff
+      - emit.response
+    deny_capabilities:
+      - git.push
+      - export.artifact
+  coder:
+    read_only_workspace: false
+    allow_capabilities:
+      - git.status
+      - git.diff
+      - git.push
+      - export.artifact
+    deny_capabilities:
+      - web.fetch
+  reviewer:
+    read_only_workspace: true
+    allow_capabilities:
+      - git.status
+      - git.diff
+      - emit.response
+    deny_capabilities:
+      - git.push
+      - export.artifact
+      - web.fetch

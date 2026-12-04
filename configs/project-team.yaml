@@ -1,0 +1,36 @@
+# lock-ai Declarative Multi-Agent Project Team Manifest
+#
+# Launch this team into a single shared locked-down sandbox with:
+#   lockai up -f configs/project-team.yaml
+#
+# Architecture:
+#   - One isolated sandbox ("dev-team") seeded from the current working directory
+#   - Enforces configs/dev-project-policy.yaml (deny-by-default egress, host-side
+#     secret masking, branch-scoped git push, per-role capability overrides)
+#   - Three collaborating sessions sharing /workspace and the sandbox-internal bus:
+#       1. planner  (read-only workspace, web.fetch allowed, git.push denied)
+#       2. coder    (read-write workspace, git.push allowed, web.fetch denied)
+#       3. reviewer (read-only workspace, git diff/status & emit.response)
+
+sandbox:
+  name: dev-team
+  driver: auto
+  seed_dir: "."
+  policy_path: "configs/dev-project-policy.yaml"
+  use_landlock: false
+
+sessions:
+  - name: planner
+    role: planner
+    cmd: ["/bin/sh"]
+  - name: coder
+    role: coder
+    cmd: ["/bin/sh"]
+  - name: reviewer
+    role: reviewer
+    cmd: ["/bin/sh"]
+
+# Optional list of external plugin manifest paths to register on startup:
+# plugins:
+#   - "configs/plugin-example.json"
+plugins: []

@@ -1,0 +1,74 @@
+[Unit]
+Description=lock-ai Host Supervisor, Policy Prover, and Capability Broker
+Documentation=https://github.com/lock-ai/lock-ai
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lockai
+Group=lockai
+# Grants access to /dev/kvm and /dev/vhost-vsock for Firecracker/QEMU MicroVMs.
+SupplementaryGroups=kvm
+
+# Managed runtime, state, and configuration directories
+RuntimeDirectory=lockai
+RuntimeDirectoryMode=0700
+StateDirectory=lockai
+StateDirectoryMode=0700
+ConfigurationDirectory=lockai
+ConfigurationDirectoryMode=0750
+WorkingDirectory=/var/lib/lockai
+
+# Host-side API token & optional broker secrets (never passed into sandboxes)
+EnvironmentFile=-/etc/lockai/env
+EnvironmentFile=-/etc/lockai/lockai.env
+
+ExecStart=/usr/local/bin/lockai daemon \
+  --listen 127.0.0.1:7700 \
+  --state-dir /var/lib/lockai \
+  --policy /etc/lockai/policy.yaml \
+  --lockctl /usr/local/bin/lockctl \
+  --shim /usr/local/bin/locksh-shim
+
+# Clean restart & backoff policy
+Restart=on-failure
+RestartSec=3s
+StartLimitBurst=5
+StartLimitIntervalSec=60s
+TimeoutStopSec=30s
+KillMode=mixed
+
+# Systemd sandboxing & privilege minimization
+# Note: Bubblewrap uses unprivileged user namespaces on Ubuntu 24.04+/Debian 12+,
+# which works cleanly with NoNewPrivileges=true (no setuid bwrap required).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/lockai /run/lockai
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+UMask=0027
+
+# Minimal device allowlist (PTYs for interactive agent windows + KVM/vsock for MicroVMs)
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=/dev/vhost-vsock rw
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/zero rw
+DeviceAllow=/dev/urandom r
+DeviceAllow=/dev/ptmx rw
+DeviceAllow=char-pts rw
+
+# Resource guardrails
+LimitNOFILE=65536
+LimitNPROC=4096
+
+[Install]
+WantedBy=multi-user.target

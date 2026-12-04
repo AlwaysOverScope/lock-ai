@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  go-test-and-race:
+    name: Go Test, Race & Live Demo
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+
+      - name: Set up Rust stable (for locksh-shim & locksh-guestd)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust/locksh-shim
+            rust/locksh-guestd
+
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          bwrap --version
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Build Rust shim and guest daemon for live integration tests
+        run: make build-rust
+
+      - name: Run Go test suite with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Build all binaries
+        run: make build
+
+      - name: Run end-to-end lockai demo
+        run: ./bin/lockai demo
+
+  rust-lint-and-test:
+    name: Rust Clippy & Release Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable with clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust/locksh-shim
+            rust/locksh-guestd
+
+      - name: Clippy and test rust/locksh-shim
+        working-directory: rust/locksh-shim
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --release
+
+      - name: Clippy and test rust/locksh-guestd
+        working-directory: rust/locksh-guestd
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --release
+
+  deploy-and-scripts-lint:
+    name: Deploy Scripts, Python & Config Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate shell scripts in deploy/ with bash -n
+        run: |
+          set -euo pipefail
+          mapfile -t scripts < <(find deploy -type f -name '*.sh' | sort)
+          if [ "${#scripts[@]}" -eq 0 ]; then
+            echo "No .sh scripts found under deploy/" >&2
+            exit 1
+          fi
+          for script in "${scripts[@]}"; do
+            echo "Checking syntax: ${script}"
+            bash -n "${script}"
+          done
+
+      - name: Compile-check external plugin demo
+        run: python3 -m py_compile deploy/examples/external-plugin-demo.py
+
+      - name: Install PyYAML for config validation
+        run: |
+          if ! python3 -c "import yaml" >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+
+      - name: Validate YAML and JSON configs
+        run: |
+          python3 - <<'PY'
+          import glob
+          import json
+          import sys
+          import yaml
+
+          yaml_files = sorted(
+              glob.glob("configs/*.yaml")
+              + glob.glob("configs/*.yml")
+              + ["deploy/proxmox/cloud-init.yaml"]
+          )
+          json_files = sorted(glob.glob("configs/*.json"))
+
+          if not yaml_files:
+              sys.exit("No YAML config files found to validate")
+          if not json_files:
+              sys.exit("No JSON config files found to validate")
+
+          for path in yaml_files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  data = yaml.safe_load(fh)
+              if data is None:
+                  sys.exit(f"YAML file is empty: {path}")
+              print(f"YAML OK: {path}")
+
+          for path in json_files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  data = json.load(fh)
+              if data is None:
+                  sys.exit(f"JSON file is empty: {path}")
+              print(f"JSON OK: {path}")
+          PY

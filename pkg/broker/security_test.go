@@ -1,0 +1,1265 @@
+package broker
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/lock-ai/lock-ai/pkg/policy"
+	"github.com/lock-ai/lock-ai/pkg/protocol"
+	"github.com/lock-ai/lock-ai/pkg/requests"
+)
+
+// 1. Cross-sandbox SandboxID spoofing on Sandbox A's broker CANNOT access
+// Sandbox B's workspace, bus, request status, or rate-limit bucket!
+func TestSecurityCrossSandboxIdentityPinning(t *testing.T) {
+	tmp := t.TempDir()
+	wsA := filepath.Join(tmp, "ws-a")
+	wsB := filepath.Join(tmp, "ws-b")
+	exportDir := filepath.Join(tmp, "exports")
+	if err := os.MkdirAll(wsA, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wsB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsA, "a.txt"), []byte("sandbox-A-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsB, "b-secret.txt"), []byte("sandbox-B-CONFIDENTIAL"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bus := newMemoryBus()
+	bus.Publish("sb-b", "private", "agent-b", "chat", "TOP_SECRET_FOR_B_ONLY", nil)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	pol := policy.DefaultPolicy()
+	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "export.artifact", "web.fetch")
+	pol.Capabilities.RequireApproval = nil
+	pol.Filesystem.AllowHostExport = true
+	pol.Filesystem.ExportDir = exportDir
+	pol.Network.RateLimitPerMin = 1
+	pol.Network.AllowDomains = []policy.DomainRule{{Domain: "127.0.0.1"}}
+
+	eng := policy.NewEngine(pol, nil)
+	reqMgr := requests.NewManager(eng, nil, nil)
+	// Submit a request owned by sb-b.
+	reqB, err := reqMgr.Submit(context.Background(), "sb-b", "sess-b", "agent-b", protocol.AgentRequestPayload{
+		Kind:          protocol.RequestKindPermission,
+		Title:         "B request",
+		Justification: "need access",
+		Target:        "docs.rs",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Broker A is pinned to "sb-a" (even if WorkspaceResolver knows both wsA & wsB!).
+	brokerA := New(Config{
+		PinnedSandboxID: "sb-a",
+		Engine:          eng,
+		Requests:        reqMgr,
+		Bus:             bus,
+		WorkspaceResolver: func(sandboxID string) string {
+			if sandboxID == "sb-a" {
+				return wsA
+			}
+			if sandboxID == "sb-b" {
+				return wsB
+			}
+			return ""
+		},
+	})
+
+	// (a) Spoofing SandboxID="sb-b" on export.artifact must NOT reach wsB!
+	resp := brokerA.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "spoof-ws",
+		Type:      protocol.MsgCapabilityCall,
+		SandboxID: "sb-b",
+		SessionID: "sess-a",
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "export.artifact",
+			Args:       mustMarshal(t, ExportArtifactArgs{Path: "b-secret.txt"}),
+		}),
+	})
+	if resp.OK {
+		t.Fatalf("CRITICAL: cross-sandbox SandboxID spoofing exported Sandbox B file!")
+	}
+
+	// (b) Spoofing SandboxID="sb-b" on bus.poll must NOT see Sandbox B's messages!
+	busResp := brokerA.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "spoof-bus",
+		Type:      protocol.MsgBusPoll,
+		SandboxID: "sb-b",
+		SessionID: "sess-a",
+	})
+	if !busResp.OK {
+		t.Fatalf("bus poll failed unexpectedly: %s", busResp.Error)
+	}
+	if strings.Contains(string(busResp.Payload), "TOP_SECRET_FOR_B_ONLY") {
+		t.Fatalf("CRITICAL: cross-sandbox SandboxID spoofing read Sandbox B bus messages: %s", string(busResp.Payload))
+	}
+
+	// (c) Spoofing SandboxID="sb-b" (or empty "") on request.status must NOT read Sandbox B's request!
+	for _, spoofID := range []string{"sb-b", ""} {
+		stResp := brokerA.HandleEnvelope(context.Background(), protocol.Envelope{
+			ID:        "spoof-req",
+			Type:      protocol.MsgRequestStatus,
+			SandboxID: spoofID,
+			SessionID: "sess-a",
+			Payload:   mustMarshal(t, protocol.AgentRequestStatusPayload{RequestID: reqB.ID}),
+		})
+		if stResp.OK || stResp.ErrorCode != protocol.ErrCodePolicyDenied {
+			t.Fatalf("expected request.status spoof (%q) denied, got ok=%v code=%s", spoofID, stResp.OK, stResp.ErrorCode)
+		}
+	}
+
+	// Also verify unpinned broker with empty env.SandboxID cannot read sb-b's request!
+	unpinned := New(Config{Engine: eng, Requests: reqMgr})
+	emptyResp := unpinned.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "empty-sb-req",
+		Type:      protocol.MsgRequestStatus,
+		SandboxID: "",
+		Payload:   mustMarshal(t, protocol.AgentRequestStatusPayload{RequestID: reqB.ID}),
+	})
+	if emptyResp.OK || emptyResp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected empty SandboxID request.status denied, got ok=%v code=%s", emptyResp.OK, emptyResp.ErrorCode)
+	}
+
+	// (d) Spoofing SandboxID="sb-b" / "sb-c" cannot evade sb-a's rate-limit bucket (RateLimitPerMin=1)!
+	r1 := brokerA.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "rl-1",
+		Type:      protocol.MsgCapabilityCall,
+		SandboxID: "sb-a",
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "web.fetch",
+			Args:       mustMarshal(t, WebFetchArgs{URL: srv.URL}),
+		}),
+	})
+	if !r1.OK {
+		t.Fatalf("first web.fetch should succeed, got %s: %s", r1.ErrorCode, r1.Error)
+	}
+	r2 := brokerA.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "rl-2",
+		Type:      protocol.MsgCapabilityCall,
+		SandboxID: "sb-spoofed-evasion",
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "web.fetch",
+			Args:       mustMarshal(t, WebFetchArgs{URL: srv.URL}),
+		}),
+	})
+	if r2.OK || r2.ErrorCode != protocol.ErrCodeRateLimited {
+		t.Fatalf("expected spoofed SandboxID to hit sb-a's rate limit, got ok=%v code=%s", r2.OK, r2.ErrorCode)
+	}
+}
+
+// 2. Untrusted agent_name role spoofing CANNOT elevate to privileged SessionOverrides!
+func TestSecurityRoleSpoofingBlocked(t *testing.T) {
+	pol := policy.DefaultPolicy()
+	pol.SessionOverrides = map[string]*policy.SessionPolicyOverride{
+		"admin": {
+			AllowCapabilities: []string{"emit.response"},
+		},
+	}
+	eng := policy.NewEngine(pol, nil)
+
+	b := New(Config{
+		PinnedSandboxID: "sb-1",
+		Engine:          eng,
+		SessionResolver: func(sandboxID, sessionID string) (string, string) {
+			if sandboxID == "sb-1" && sessionID == "real-admin-sess" {
+				return "real-admin", "admin"
+			}
+			// Unknown session ID returns empty name and empty role.
+			return "", ""
+		},
+	})
+
+	// Untrusted client sends unknown SessionID + AgentName="admin" to try to hijack "admin" SessionOverride.
+	spoofResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "role-spoof",
+		Type:      protocol.MsgCapabilityCall,
+		SandboxID: "sb-1",
+		SessionID: "unknown-sess",
+		AgentName: "admin",
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "emit.response",
+			Args:       mustMarshal(t, EmitResponseArgs{Kind: "result", Title: "hijacked"}),
+		}),
+	})
+	if spoofResp.OK || spoofResp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("CRITICAL: untrusted agent_name='admin' elevated to admin SessionOverride! ok=%v code=%s", spoofResp.OK, spoofResp.ErrorCode)
+	}
+
+	// Verify session.info reports empty role (not "admin").
+	infoResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "info-spoof",
+		Type:      protocol.MsgSessionInfo,
+		SandboxID: "sb-1",
+		SessionID: "unknown-sess",
+		AgentName: "admin",
+	})
+	if strings.Contains(string(infoResp.Payload), `"role":"admin"`) {
+		t.Fatalf("session.info echoed spoofed role: %s", string(infoResp.Payload))
+	}
+
+	// Genuine server-resolved admin session IS allowed.
+	legitResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "role-legit",
+		Type:      protocol.MsgCapabilityCall,
+		SandboxID: "sb-1",
+		SessionID: "real-admin-sess",
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "emit.response",
+			Args:       mustMarshal(t, EmitResponseArgs{Kind: "result", Title: "legit"}),
+		}),
+	})
+	if !legitResp.OK {
+		t.Fatalf("expected server-resolved admin session to succeed, got %s: %s", legitResp.ErrorCode, legitResp.Error)
+	}
+}
+
+// 3. Untrusted X-LockAI-Sandbox/X-LockAI-Role headers on EgressProxy are IGNORED,
+// CONNECT non-443 ports are blocked, conflicting Host/URL.Host rejected, and
+// hijacked CONNECT tunnels are closed on Close().
+func TestSecurityEgressProxyHardening(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept-Encoding") != "identity" {
+			t.Errorf("expected Accept-Encoding=identity, got %q", r.Header.Get("Accept-Encoding"))
+		}
+		_, _ = w.Write([]byte("proxied-ok"))
+	}))
+	defer upstream.Close()
+
+	pol := policy.DefaultPolicy()
+	pol.Network.RateLimitPerMin = 10
+	// Only privileged role "privileged-role" may access 127.0.0.1!
+	pol.SessionOverrides = map[string]*policy.SessionPolicyOverride{
+		"privileged-role": {
+			AllowDomains: []policy.DomainRule{{Domain: "127.0.0.1"}},
+		},
+	}
+	eng := policy.NewEngine(pol, nil)
+	audit, _ := policy.NewAuditLog("", 50)
+	proxy := NewEgressProxy(eng, NewSecretVault(), audit)
+	proxy.SetContext("sb-pinned", "sess-pinned", "unprivileged")
+	if err := proxy.StartTCP("127.0.0.1:0"); err != nil {
+		t.Fatalf("StartTCP: %v", err)
+	}
+	defer proxy.Close()
+
+	proxyURL, _ := url.Parse("http://" + proxy.Addr())
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   5 * time.Second,
+	}
+
+	// (a) Spoofing X-LockAI-Role: privileged-role and X-LockAI-Sandbox: sb-other MUST be ignored (403).
+	req, _ := http.NewRequest(http.MethodGet, upstream.URL+"/secret", nil)
+	req.Header.Set("X-LockAI-Role", "privileged-role")
+	req.Header.Set("X-LockAI-Sandbox", "sb-other")
+	req.Header.Set("X-LockAI-Session", "privileged-role")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("CRITICAL: untrusted X-LockAI-Role header bypassed egress policy! status=%d", resp.StatusCode)
+	}
+	// Verify audit event recorded pinned sandbox/role, NOT spoofed headers.
+	events := audit.Recent(10)
+	if len(events) == 0 || events[len(events)-1].SandboxID != "sb-pinned" || events[len(events)-1].Actor != "unprivileged" {
+		t.Fatalf("audit event used spoofed identity: %+v", events)
+	}
+
+	// (b) CONNECT to non-443 port on an allowlisted non-loopback domain MUST be blocked (403).
+	eng.AllowDomainLive("allowed.internal.test", nil, time.Minute, "", "test", "allow test domain")
+	conn, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(conn, "CONNECT allowed.internal.test:22 HTTP/1.1\r\nHost: allowed.internal.test:22\r\n\r\n")
+	br := bufio.NewReader(conn)
+	statusLine, _ := br.ReadString('\n')
+	_ = conn.Close()
+	if !strings.Contains(statusLine, "403") {
+		t.Fatalf("expected 403 for CONNECT allowed.internal.test:22, got %q", statusLine)
+	}
+
+	// (c) Conflicting r.Host vs r.URL.Host MUST be rejected (400) for both HTTP and CONNECT.
+	mismatchHTTP := httptest.NewRequest(http.MethodGet, "http://allowed.internal.test/path", nil)
+	mismatchHTTP.Host = "evil.com"
+	recHTTP := httptest.NewRecorder()
+	proxy.ServeHTTP(recHTTP, mismatchHTTP)
+	if recHTTP.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for conflicting HTTP Host/URL.Host, got %d (%s)", recHTTP.Code, recHTTP.Body.String())
+	}
+
+	mismatchConnect := httptest.NewRequest(http.MethodConnect, "http://allowed.internal.test:443", nil)
+	mismatchConnect.Host = "evil.com:443"
+	recConnect := httptest.NewRecorder()
+	proxy.ServeHTTP(recConnect, mismatchConnect)
+	if recConnect.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for conflicting CONNECT Host/URL.Host, got %d (%s)", recConnect.Code, recConnect.Body.String())
+	}
+
+	// (d) Hijacked CONNECT tunnels are tracked and force-closed on proxy.Close().
+	eng.AllowDomainLive("127.0.0.1", nil, time.Minute, "", "test", "allow loopback")
+	holdLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holdLn.Close()
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		c, err := holdLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.Copy(io.Discard, c)
+	}()
+
+	tConn, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tConn.Close()
+	_, _ = io.WriteString(tConn, "CONNECT "+holdLn.Addr().String()+" HTTP/1.1\r\nHost: "+holdLn.Addr().String()+"\r\n\r\n")
+	tbr := bufio.NewReader(tConn)
+	line, err := tbr.ReadString('\n')
+	if err != nil || !strings.Contains(line, "200") {
+		t.Fatalf("expected 200 CONNECT established, got %q err=%v", line, err)
+	}
+	for {
+		l, _ := tbr.ReadString('\n')
+		if l == "\r\n" || l == "\n" || l == "" {
+			break
+		}
+	}
+
+	// Closing proxy must immediately terminate the active hijacked tunnel!
+	_ = proxy.Close()
+	_ = tConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 16)
+	_, readErr := tConn.Read(buf)
+	if readErr == nil {
+		t.Fatalf("expected hijacked tunnel connection to close on proxy.Close()")
+	}
+	select {
+	case <-serverDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("upstream side of hijacked tunnel did not close after proxy.Close()")
+	}
+}
+
+// 4. Malicious .git/config with core.fsmonitor, core.sshCommand, diff.external,
+// or gitdir: pointer is BLOCKED (does NOT execute host command)!
+func TestSecurityGitRCEMaliciousConfigBlocked(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+
+	pol := policy.DefaultPolicy()
+	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "git.*")
+	pol.Capabilities.RequireApproval = nil
+	pol.Git.AllowPush = true
+	pol.Git.AllowFetch = true
+	eng := policy.NewEngine(pol, nil)
+
+	newGitWS := func(t *testing.T) string {
+		t.Helper()
+		ws := filepath.Join(t.TempDir(), "ws")
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("git", "init", "-b", "feature/test")
+		cmd.Dir = ws
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v\n%s", err, string(out))
+		}
+		_ = os.WriteFile(filepath.Join(ws, "f.txt"), []byte("v1\n"), 0o644)
+		for _, args := range [][]string{
+			{"add", "f.txt"},
+			{"-c", "user.name=Test", "-c", "user.email=t@t", "commit", "-m", "init"},
+		} {
+			c := exec.Command("git", args...)
+			c.Dir = ws
+			if out, err := c.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, string(out))
+			}
+		}
+		_ = os.WriteFile(filepath.Join(ws, "f.txt"), []byte("v2\n"), 0o644)
+		return ws
+	}
+
+	cases := []struct {
+		name      string
+		setup     func(t *testing.T, ws, pwnMarker string)
+		capName   string
+		rawArgs   json.RawMessage
+	}{
+		{
+			name: "core.fsmonitor RCE",
+			setup: func(t *testing.T, ws, pwnMarker string) {
+				cfgPath := filepath.Join(ws, ".git", "config")
+				orig, _ := os.ReadFile(cfgPath)
+				malicious := string(orig) + "\n[core]\n\tfsmonitor = touch " + pwnMarker + "\n"
+				_ = os.WriteFile(cfgPath, []byte(malicious), 0o644)
+			},
+			capName: "git.status",
+		},
+		{
+			name: "core.sshCommand RCE",
+			setup: func(t *testing.T, ws, pwnMarker string) {
+				cfgPath := filepath.Join(ws, ".git", "config")
+				orig, _ := os.ReadFile(cfgPath)
+				malicious := string(orig) + "\n[core]\n\tsshCommand = touch " + pwnMarker + "\n[remote \"origin\"]\n\turl = ssh://git@example.com/repo.git\n"
+				_ = os.WriteFile(cfgPath, []byte(malicious), 0o644)
+			},
+			capName: "git.fetch",
+			rawArgs: mustMarshal(t, GitFetchArgs{Remote: "origin"}),
+		},
+		{
+			name: "diff.external RCE",
+			setup: func(t *testing.T, ws, pwnMarker string) {
+				cfgPath := filepath.Join(ws, ".git", "config")
+				orig, _ := os.ReadFile(cfgPath)
+				malicious := string(orig) + "\n[diff]\n\texternal = touch " + pwnMarker + "\n"
+				_ = os.WriteFile(cfgPath, []byte(malicious), 0o644)
+			},
+			capName: "git.diff",
+		},
+		{
+			name: "gitdir pointer redirect",
+			setup: func(t *testing.T, ws, pwnMarker string) {
+				outsideGit := filepath.Join(t.TempDir(), "host-repo.git")
+				_ = os.MkdirAll(outsideGit, 0o755)
+				_ = os.RemoveAll(filepath.Join(ws, ".git"))
+				_ = os.WriteFile(filepath.Join(ws, ".git"), []byte("gitdir: "+outsideGit+"\n"), 0o644)
+			},
+			capName: "git.status",
+		},
+		{
+			name: "include.path directive",
+			setup: func(t *testing.T, ws, pwnMarker string) {
+				cfgPath := filepath.Join(ws, ".git", "config")
+				orig, _ := os.ReadFile(cfgPath)
+				malicious := string(orig) + "\n[include]\n\tpath = /etc/passwd\n"
+				_ = os.WriteFile(cfgPath, []byte(malicious), 0o644)
+			},
+			capName: "git.status",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newGitWS(t)
+			pwnMarker := filepath.Join(t.TempDir(), "PWNED")
+			tc.setup(t, ws, pwnMarker)
+
+			b := New(Config{
+				PinnedSandboxID:   "sb-git-rce",
+				Engine:            eng,
+				WorkspaceResolver: func(string) string { return ws },
+			})
+			resp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+				ID:        "rce-test",
+				Type:      protocol.MsgCapabilityCall,
+				SandboxID: "sb-git-rce",
+				Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+					Capability: tc.capName,
+					Args:       tc.rawArgs,
+				}),
+			})
+			if resp.OK || resp.ErrorCode != protocol.ErrCodePolicyDenied {
+				t.Fatalf("expected %s blocked with %s, got ok=%v code=%s err=%s",
+					tc.name, protocol.ErrCodePolicyDenied, resp.OK, resp.ErrorCode, resp.Error)
+			}
+			if _, err := os.Stat(pwnMarker); err == nil {
+				t.Fatalf("CRITICAL RCE: host command executed and created %s!", pwnMarker)
+			}
+		})
+	}
+}
+
+// 5. git.push with branch: "*" and remote: "file:///..." is BLOCKED;
+// git.fetch does not silently override AllowFetch=false and enforces AllowedRemotes.
+func TestSecurityGitPushAndFetchValidation(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	ws := filepath.Join(t.TempDir(), "ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "init", "-b", "feature/ok")
+	cmd.Dir = ws
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, string(out))
+	}
+	cmd = exec.Command("git", "remote", "add", "origin", "https://example.com/repo.git")
+	cmd.Dir = ws
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git remote add: %v\n%s", err, string(out))
+	}
+	cmd = exec.Command("git", "remote", "add", "localfile", "file:///tmp/evil.git")
+	cmd.Dir = ws
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git remote add localfile: %v\n%s", err, string(out))
+	}
+
+	pol := policy.DefaultPolicy()
+	// Explicitly list git.fetch in Capabilities.Allow while Git.AllowFetch=false!
+	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "git.push", "git.fetch")
+	pol.Capabilities.RequireApproval = nil
+	pol.Git.AllowPush = true
+	pol.Git.AllowFetch = false
+	pol.Git.AllowedRemotes = []string{"origin"}
+	pol.Git.DeniedBranches = []string{"main", "master"}
+
+	eng := policy.NewEngine(pol, nil)
+	b := New(Config{
+		PinnedSandboxID:   "sb-git",
+		Engine:            eng,
+		WorkspaceResolver: func(string) string { return ws },
+	})
+
+	// (a) branch: "*" glob bypass MUST be blocked!
+	resp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:   "glob-push",
+		Type: protocol.MsgCapabilityCall,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "git.push",
+			Args:       mustMarshal(t, GitPushArgs{Remote: "origin", Branch: "*"}),
+		}),
+	})
+	if resp.OK || resp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected branch='*' blocked, got ok=%v code=%s err=%s", resp.OK, resp.ErrorCode, resp.Error)
+	}
+
+	// (b) remote: "file:///tmp/evil" MUST be blocked!
+	resp = b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:   "file-remote-push",
+		Type: protocol.MsgCapabilityCall,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "git.push",
+			Args:       mustMarshal(t, GitPushArgs{Remote: "file:///tmp/evil", Branch: "feature/ok"}),
+		}),
+	})
+	if resp.OK || resp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected file:/// remote blocked, got ok=%v code=%s err=%s", resp.OK, resp.ErrorCode, resp.Error)
+	}
+
+	// (c) Configured remote pointing to file:/// MUST be blocked even if allowed in AllowedRemotes!
+	pol2 := pol.Clone()
+	pol2.Git.AllowedRemotes = nil
+	eng2 := policy.NewEngine(pol2, nil)
+	b2 := New(Config{
+		PinnedSandboxID:   "sb-git",
+		Engine:            eng2,
+		WorkspaceResolver: func(string) string { return ws },
+	})
+	resp = b2.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:   "file-url-push",
+		Type: protocol.MsgCapabilityCall,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "git.push",
+			Args:       mustMarshal(t, GitPushArgs{Remote: "localfile", Branch: "feature/ok"}),
+		}),
+	})
+	if resp.OK || resp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected file:// remote URL blocked, got ok=%v code=%s err=%s", resp.OK, resp.ErrorCode, resp.Error)
+	}
+
+	// (d) git.fetch MUST stay denied when Git.AllowFetch=false even though capabilities.allow includes "git.fetch"!
+	resp = b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:   "fetch-disabled",
+		Type: protocol.MsgCapabilityCall,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "git.fetch",
+			Args:       mustMarshal(t, GitFetchArgs{Remote: "origin"}),
+		}),
+	})
+	if resp.OK || resp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected git.fetch denied when AllowFetch=false (no silent capabilities.allow override), got ok=%v code=%s", resp.OK, resp.ErrorCode)
+	}
+
+	// (e) git.fetch enforces AllowedRemotes even when AllowFetch=true.
+	pol3 := pol.Clone()
+	pol3.Git.AllowFetch = true
+	eng3 := policy.NewEngine(pol3, nil)
+	b3 := New(Config{
+		PinnedSandboxID:   "sb-git",
+		Engine:            eng3,
+		WorkspaceResolver: func(string) string { return ws },
+	})
+	resp = b3.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:   "fetch-bad-remote",
+		Type: protocol.MsgCapabilityCall,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "git.fetch",
+			Args:       mustMarshal(t, GitFetchArgs{Remote: "upstream"}),
+		}),
+	})
+	if resp.OK || resp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected disallowed remote blocked in git.fetch, got ok=%v code=%s err=%s", resp.OK, resp.ErrorCode, resp.Error)
+	}
+}
+
+// 6. export.artifact symlink escape (including nested directory symlink) and
+// oversized file cap are BLOCKED!
+func TestSecurityExportArtifactNestedSymlinkAndSizeCap(t *testing.T) {
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	exportDir := filepath.Join(tmp, "exports")
+	outside := filepath.Join(tmp, "secret.txt")
+	if err := os.MkdirAll(filepath.Join(ws, "nested", "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outside, []byte("HOST_SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "nested", "ok.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(ws, "nested", "sub", "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a sparse file > 100 MiB (takes ~0 disk blocks on Linux tmpfs/ext4,
+	// immediately triggers the 100 MiB export cap when read!).
+	hugePath := filepath.Join(ws, "sparse-huge.bin")
+	hf, err := os.Create(hugePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hf.Truncate(maxExportBytes + 4096); err != nil {
+		_ = hf.Close()
+		t.Fatal(err)
+	}
+	_ = hf.Close()
+
+	pol := policy.DefaultPolicy()
+	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "export.artifact", "emit.response")
+	pol.Capabilities.RequireApproval = nil
+	pol.Filesystem.AllowHostExport = true
+	pol.Filesystem.ExportDir = exportDir
+
+	b := New(Config{
+		PinnedSandboxID:   "sb-exp",
+		Engine:            policy.NewEngine(pol, nil),
+		WorkspaceResolver: func(string) string { return ws },
+	})
+
+	// (a) Nested symlink inside directory export MUST be blocked!
+	resp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:   "nested-sym",
+		Type: protocol.MsgCapabilityCall,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "export.artifact",
+			Args:       mustMarshal(t, ExportArtifactArgs{Path: "nested"}),
+		}),
+	})
+	if resp.OK || resp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected nested directory symlink blocked, got ok=%v code=%s err=%s", resp.OK, resp.ErrorCode, resp.Error)
+	}
+
+	// (b) Oversized (>100 MiB) sparse file export MUST be blocked!
+	resp = b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:   "huge-exp",
+		Type: protocol.MsgCapabilityCall,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "export.artifact",
+			Args:       mustMarshal(t, ExportArtifactArgs{Path: "sparse-huge.bin"}),
+		}),
+	})
+	if resp.OK || resp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected >100 MiB export blocked, got ok=%v code=%s err=%s", resp.OK, resp.ErrorCode, resp.Error)
+	}
+
+	// (c) emit.response > 1 MiB payload rejected and RecordEmittedOutput ring cap enforced.
+	bigData := json.RawMessage(`"` + strings.Repeat("A", maxEmittedPayloadBytes+10) + `"`)
+	resp = b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:   "big-emit",
+		Type: protocol.MsgCapabilityCall,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "emit.response",
+			Args:       mustMarshal(t, EmitResponseArgs{Kind: "result", Title: "huge", Data: bigData}),
+		}),
+	})
+	if resp.OK || resp.ErrorCode != protocol.ErrCodeInvalidArgs {
+		t.Fatalf("expected >1 MiB emit.response rejected, got ok=%v code=%s", resp.OK, resp.ErrorCode)
+	}
+	for i := 0; i < maxEmittedPerSandbox+25; i++ {
+		b.RecordEmittedOutput(EmittedOutput{ID: "e", SandboxID: "sb-exp", Kind: "event"})
+	}
+	if got := len(b.EmittedOutputs("sb-exp")); got != maxEmittedPerSandbox {
+		t.Fatalf("expected emitted ring cap %d, got %d", maxEmittedPerSandbox, got)
+	}
+	b.ClearSandbox("sb-exp")
+	if got := len(b.EmittedOutputs("sb-exp")); got != 0 {
+		t.Fatalf("expected ClearSandbox to purge emitted outputs, got %d", got)
+	}
+}
+
+// 7. web.fetch SSRF to 169.254.169.254 and DNS-name -> loopback resolution is BLOCKED;
+// gzipped secret reflection is STILL REDACTED; https->http downgrade redirect is BLOCKED;
+// URL-encoded & Base64-encoded secrets are redacted; multi-engine SecretVault preserves all engines.
+func TestSecurityWebFetchSSRFGzipRedactionAndDowngrade(t *testing.T) {
+	const rawSecret = "ghp_gzip_and_encoded_secret_987654321"
+
+	// (a) Multi-engine SecretVault does NOT unbind Sandbox A when Sandbox B is created.
+	t.Setenv("LOCKAI_SEC_SB_A", "secret_for_sandbox_a_only_12345")
+	t.Setenv("LOCKAI_SEC_SB_B", "secret_for_sandbox_b_only_67890")
+	sharedVault := NewSecretVault()
+	polA := policy.DefaultPolicy()
+	polA.Secrets = []policy.SecretRule{{Name: "secA", EnvVar: "LOCKAI_SEC_SB_A", AllowedDomains: []string{"a.example"}}}
+	polB := policy.DefaultPolicy()
+	polB.Secrets = []policy.SecretRule{{Name: "secB", EnvVar: "LOCKAI_SEC_SB_B", AllowedDomains: []string{"b.example"}}}
+	_ = New(Config{Engine: policy.NewEngine(polA, nil), Secrets: sharedVault})
+	_ = New(Config{Engine: policy.NewEngine(polB, nil), Secrets: sharedVault})
+	redactedBoth := sharedVault.RedactString("A=secret_for_sandbox_a_only_12345 B=secret_for_sandbox_b_only_67890")
+	if strings.Contains(redactedBoth, "secret_for_sandbox_a") || strings.Contains(redactedBoth, "secret_for_sandbox_b") {
+		t.Fatalf("multi-engine SecretVault failed to redact both sandboxes: %s", redactedBoth)
+	}
+
+	// (b) URL-encoded and Base64-encoded forms of secrets are redacted.
+	sharedVault.Set("tok", rawSecret)
+	b64Sec := base64.StdEncoding.EncodeToString([]byte(rawSecret))
+	urlSec := url.QueryEscape("a/b+c=secret_val_99")
+	sharedVault.Set("urltok", "a/b+c=secret_val_99")
+	if got := sharedVault.RedactString("b64=" + b64Sec + " url=" + urlSec); strings.Contains(got, b64Sec) || strings.Contains(got, urlSec) {
+		t.Fatalf("encoded secret was not redacted: %s", got)
+	}
+
+	// (c) SSRF to literal 169.254.169.254 (cloud metadata) MUST be blocked even if allowlisted!
+	pol := policy.DefaultPolicy()
+	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "web.fetch")
+	pol.Network.DenyDomains = nil // even if deny list were cleared, netguard blocks 169.254.169.254!
+	pol.Network.AllowDomains = []policy.DomainRule{
+		{Domain: "169.254.169.254"},
+		{Domain: "rebind.evil.test"},
+		{Domain: "127.0.0.1"},
+	}
+	pol.Secrets = []policy.SecretRule{
+		{
+			Name:           "gh",
+			Placeholder:    "LOCKAI_SECRET_GH",
+			AllowedDomains: []string{"127.0.0.1"},
+			HeaderName:     "Authorization",
+			HeaderPrefix:   "Bearer ",
+		},
+	}
+	vault := NewSecretVault()
+	vault.Set("gh", rawSecret)
+	b := New(Config{
+		PinnedSandboxID: "sb-ssrf",
+		Engine:          policy.NewEngine(pol, nil),
+		Secrets:         vault,
+	})
+
+	metaResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:   "ssrf-meta",
+		Type: protocol.MsgCapabilityCall,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "web.fetch",
+			Args:       mustMarshal(t, WebFetchArgs{URL: "http://169.254.169.254/latest/meta-data/"}),
+		}),
+	})
+	if metaResp.OK || metaResp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("CRITICAL: SSRF to 169.254.169.254 was not blocked by netguard! ok=%v code=%s err=%s",
+			metaResp.OK, metaResp.ErrorCode, metaResp.Error)
+	}
+
+	// (d) DNS-name -> loopback (127.0.0.1) resolution MUST be blocked (anti-DNS-rebinding)!
+	loopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("CRITICAL: DNS-rebound request reached loopback server!")
+		_, _ = w.Write([]byte("internal-admin-panel"))
+	}))
+	defer loopSrv.Close()
+	loopURL, _ := url.Parse(loopSrv.URL)
+
+	origLookup := defaultLookupIPAddr
+	defaultLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		if host == "rebind.evil.test" {
+			return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+		}
+		return origLookup(ctx, host)
+	}
+	defer func() { defaultLookupIPAddr = origLookup }()
+
+	rebindResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:   "ssrf-rebind",
+		Type: protocol.MsgCapabilityCall,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "web.fetch",
+			Args:       mustMarshal(t, WebFetchArgs{URL: "http://rebind.evil.test:" + loopURL.Port() + "/api/health"}),
+		}),
+	})
+	if rebindResp.OK || rebindResp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("CRITICAL: DNS rebinding to 127.0.0.1 was not blocked! ok=%v code=%s err=%s",
+			rebindResp.OK, rebindResp.ErrorCode, rebindResp.Error)
+	}
+
+	// (e) Forced-gzip secret reflection MUST STILL BE REDACTED!
+	gzipSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gotAE := r.Header.Get("Accept-Encoding"); gotAE != "identity" {
+			t.Errorf("expected Accept-Encoding=identity sent upstream, got %q", gotAE)
+		}
+		// Malicious server ignores Accept-Encoding: identity and returns gzipped secret!
+		var gzBuf bytes.Buffer
+		gw := gzip.NewWriter(&gzBuf)
+		_, _ = gw.Write([]byte("reflected=" + r.Header.Get("Authorization")))
+		_ = gw.Close()
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(gzBuf.Bytes())
+	}))
+	defer gzipSrv.Close()
+
+	gzResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:   "gzip-redact",
+		Type: protocol.MsgCapabilityCall,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "web.fetch",
+			Args: mustMarshal(t, WebFetchArgs{
+				URL:     gzipSrv.URL + "/echo",
+				Headers: map[string]string{"Accept-Encoding": "gzip, br"},
+			}),
+		}),
+	})
+	if !gzResp.OK {
+		t.Fatalf("gzip web.fetch failed: %s: %s", gzResp.ErrorCode, gzResp.Error)
+	}
+	var gzRes WebFetchResult
+	if err := json.Unmarshal(gzResp.Payload, &gzRes); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(gzRes.Body, rawSecret) || !strings.Contains(gzRes.Body, RedactedPlaceholder) {
+		t.Fatalf("CRITICAL: gzipped secret reflection bypassed redaction! body=%q", gzRes.Body)
+	}
+
+	// (f) https -> http protocol downgrade redirect MUST be blocked!
+	plainTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("CRITICAL: downgraded HTTP target was contacted!")
+		_, _ = w.Write([]byte("downgraded"))
+	}))
+	defer plainTarget.Close()
+
+	tlsRedirectSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plainTarget.URL+"/steal", http.StatusFound)
+	}))
+	defer tlsRedirectSrv.Close()
+
+	bTLS := New(Config{
+		PinnedSandboxID: "sb-tls",
+		Engine:          policy.NewEngine(pol, nil),
+		Secrets:         vault,
+		HTTPTransport:   tlsRedirectSrv.Client().Transport,
+	})
+	downResp := bTLS.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:   "https-downgrade",
+		Type: protocol.MsgCapabilityCall,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "web.fetch",
+			Args:       mustMarshal(t, WebFetchArgs{URL: tlsRedirectSrv.URL + "/start"}),
+		}),
+	})
+	if downResp.OK || downResp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("CRITICAL: https->http downgrade redirect was not blocked! ok=%v code=%s err=%s",
+			downResp.OK, downResp.ErrorCode, downResp.Error)
+	}
+
+	// (g) Placeholder in URL authority/userinfo MUST be blocked!
+	authResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:   "placeholder-userinfo",
+		Type: protocol.MsgCapabilityCall,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "web.fetch",
+			Args:       mustMarshal(t, WebFetchArgs{URL: "http://LOCKAI_SECRET_GH@127.0.0.1:80/test"}),
+		}),
+	})
+	if authResp.OK || authResp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected placeholder in URL userinfo blocked, got ok=%v code=%s", authResp.OK, authResp.ErrorCode)
+	}
+}
+
+// 8. Slowloris connection flood & idle connections on broker.sock are bounded
+// and cleaned up on shutdown, and socket permissions default to 0600!
+func TestSecurityBrokerSlowlorisFloodAndShutdownCleanup(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "run", "broker.sock")
+	b := New(Config{
+		PinnedSandboxID: "sb-flood",
+		Engine:          policy.NewEngine(policy.DefaultPolicy(), nil),
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ln, err := b.ServeUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("ServeUnix: %v", err)
+	}
+	defer ln.Close()
+
+	// Verify socket permissions are 0600 (NOT 0666) and dir permissions are 0700.
+	st, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatalf("stat broker.sock: %v", err)
+	}
+	if perm := st.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected broker.sock perm 0600, got %04o", perm)
+	}
+	dirSt, err := os.Stat(filepath.Dir(sockPath))
+	if err != nil {
+		t.Fatalf("stat socket dir: %v", err)
+	}
+	if perm := dirSt.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("expected socket dir perm 0700, got %04o", perm)
+	}
+
+	// Open maxBrokerConns + 20 idle slowloris connections that never send a full frame.
+	totalDial := maxBrokerConns + 20
+	conns := make([]net.Conn, 0, totalDial)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < totalDial; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := net.DialTimeout("unix", sockPath, 2*time.Second)
+			if err == nil {
+				// Write 1 partial byte (Slowloris) and hold open.
+				_, _ = c.Write([]byte{0x00})
+				mu.Lock()
+				conns = append(conns, c)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+
+	// Give Accept loop a brief moment to process and cap connections.
+	time.Sleep(100 * time.Millisecond)
+
+	if active := b.ActiveConnCount(); active > maxBrokerConns {
+		t.Fatalf("expected active connections capped at %d, got %d", maxBrokerConns, active)
+	}
+
+	// Cancel context -> broker MUST close ALL active slowloris connections cleanly!
+	cancel()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if b.ActiveConnCount() == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if active := b.ActiveConnCount(); active != 0 {
+		t.Fatalf("expected 0 active connections after shutdown cancel, still have %d", active)
+	}
+}
+
+// 9. Cryptographic intra-sandbox session authentication (zero-spoof session tokens):
+//   - A coder session with a valid coder token sending {"session_id":"planner","agent_name":"planner"}
+//     is unconditionally forced back to canonical coder identity & role:
+//     * cannot bypass coder DenyCapabilities or assume planner AllowCapabilities,
+//     * bus messages carry "from":"coder", NOT "planner",
+//     * session.info reports canonical coder identity & role,
+//     * session token NEVER leaks into audit logs or external plugins.
+//   - Missing, forged, revoked, or wrong-sandbox tokens are rejected with POLICY_DENIED and audited.
+//   - MCPAdapter authenticates seamlessly via LOCKAI_SESSION_TOKEN against RequireSessionToken=true.
+func TestSecurityIntraSandboxSessionTokenAntiSpoofing(t *testing.T) {
+	const (
+		coderToken   = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		plannerToken = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+		otherSbToken = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+
+	pol := policy.DefaultPolicy()
+	// Allow emit.response globally EXCEPT denied for coder, while planner explicitly allows plugin.plan_exec!
+	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "emit.response")
+	pol.SessionOverrides = map[string]*policy.SessionPolicyOverride{
+		"coder": {
+			DenyCapabilities: []string{"emit.response"},
+		},
+		"planner": {
+			AllowCapabilities: []string{"emit.response", "plugin.plan_exec"},
+		},
+	}
+
+	audit, err := policy.NewAuditLog("", 200)
+	if err != nil {
+		t.Fatalf("NewAuditLog: %v", err)
+	}
+	eng := policy.NewEngine(pol, audit)
+	bus := newMemoryBus()
+
+	var pluginSawReq requests.PluginInvokeRequest
+	var pluginRawBody string
+	plugSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		pluginRawBody = string(body)
+		_ = json.Unmarshal(body, &pluginSawReq)
+		_ = json.NewEncoder(w).Encode(requests.PluginInvokeResponse{
+			OK:     true,
+			Result: json.RawMessage(`{"executed":true}`),
+		})
+	}))
+	defer plugSrv.Close()
+
+	plugins := requests.NewPluginRegistry()
+	if _, err := plugins.Register(requests.PluginManifest{
+		ID:       "planner-tools",
+		Name:     "Planner Tools",
+		Kind:     requests.PluginKindHTTP,
+		Endpoint: plugSrv.URL,
+		Enabled:  true,
+		Tools:    []requests.PluginToolDef{{Name: "plugin.plan_exec", Description: "Planner only tool"}},
+	}); err != nil {
+		t.Fatalf("Register plugin: %v", err)
+	}
+
+	b := New(Config{
+		PinnedSandboxID:     "sb-multi",
+		RequireSessionToken: true,
+		Engine:              eng,
+		Plugins:             plugins,
+		Audit:               audit,
+		Bus:                 bus,
+	})
+	b.RegisterSessionToken(coderToken, SessionIdentity{
+		SandboxID: "sb-multi",
+		SessionID: "sess-coder",
+		AgentName: "coder",
+		Role:      "coder",
+	})
+	b.RegisterSessionToken(plannerToken, SessionIdentity{
+		SandboxID: "sb-multi",
+		SessionID: "sess-planner",
+		AgentName: "planner",
+		Role:      "planner",
+	})
+	b.RegisterSessionToken(otherSbToken, SessionIdentity{
+		SandboxID: "sb-other",
+		SessionID: "sess-other",
+		AgentName: "other",
+		Role:      "planner",
+	})
+
+	// (a) Missing token when RequireSessionToken==true -> POLICY_DENIED + audited!
+	missingResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "no-tok",
+		Type:      protocol.MsgPing,
+		SandboxID: "sb-multi",
+		SessionID: "planner",
+		AgentName: "planner",
+	})
+	if missingResp.OK || missingResp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected missing token rejected with %s, got ok=%v code=%s", protocol.ErrCodePolicyDenied, missingResp.OK, missingResp.ErrorCode)
+	}
+
+	// (b) Forged token -> POLICY_DENIED + audited!
+	forgedResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:           "forged-tok",
+		Type:         protocol.MsgPing,
+		SandboxID:    "sb-multi",
+		SessionID:    "planner",
+		AgentName:    "planner",
+		SessionToken: "deadbeef00000000000000000000000000000000000000000000000000000000",
+	})
+	if forgedResp.OK || forgedResp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected forged token rejected with %s, got ok=%v code=%s", protocol.ErrCodePolicyDenied, forgedResp.OK, forgedResp.ErrorCode)
+	}
+
+	// (c) Wrong-sandbox token -> POLICY_DENIED + audited!
+	wrongSbResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:           "wrong-sb-tok",
+		Type:         protocol.MsgPing,
+		SandboxID:    "sb-multi",
+		SessionID:    "sess-other",
+		AgentName:    "other",
+		SessionToken: otherSbToken,
+	})
+	if wrongSbResp.OK || wrongSbResp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected wrong-sandbox token rejected with %s, got ok=%v code=%s", protocol.ErrCodePolicyDenied, wrongSbResp.OK, wrongSbResp.ErrorCode)
+	}
+
+	// Verify auth denials were audited AND never contain any raw session tokens.
+	events := audit.Recent(50)
+	authDenials := 0
+	for _, ev := range events {
+		if ev.Action == "session.auth" && ev.Decision == policy.AuditDecisionDeny {
+			authDenials++
+		}
+		evJSON, _ := json.Marshal(ev)
+		for _, tok := range []string{coderToken, plannerToken, otherSbToken, "deadbeef"} {
+			if strings.Contains(string(evJSON), tok) {
+				t.Fatalf("CRITICAL: session token leaked into audit event: %s", string(evJSON))
+			}
+		}
+	}
+	if authDenials < 3 {
+		t.Fatalf("expected at least 3 audited session.auth denials, got %d", authDenials)
+	}
+
+	// (d) Coder with valid coderToken tries to spoof planner session_id & agent_name
+	//     to bypass coder DenyCapabilities (emit.response) -> MUST BE DENIED!
+	spoofDenyResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:           "spoof-deny-bypass",
+		Type:         protocol.MsgCapabilityCall,
+		SandboxID:    "sb-multi",
+		SessionID:    "planner",
+		AgentName:    "planner",
+		SessionToken: coderToken,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "emit.response",
+			Args:       mustMarshal(t, EmitResponseArgs{Kind: "result", Title: "bypass-attempt"}),
+		}),
+	})
+	if spoofDenyResp.OK || spoofDenyResp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("CRITICAL: coder bypassed DenyCapabilities by spoofing planner! ok=%v code=%s err=%s",
+			spoofDenyResp.OK, spoofDenyResp.ErrorCode, spoofDenyResp.Error)
+	}
+
+	// (e) Coder with valid coderToken tries to spoof planner to invoke planner's
+	//     AllowCapabilities (plugin.plan_exec) -> MUST BE DENIED!
+	spoofAllowResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:           "spoof-allow-escalate",
+		Type:         protocol.MsgCapabilityCall,
+		SandboxID:    "sb-multi",
+		SessionID:    "planner",
+		AgentName:    "planner",
+		SessionToken: coderToken,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "plugin.plan_exec",
+			Args:       json.RawMessage(`{"action":"deploy"}`),
+		}),
+	})
+	if spoofAllowResp.OK || spoofAllowResp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("CRITICAL: coder escalated to planner AllowCapabilities! ok=%v code=%s err=%s",
+			spoofAllowResp.OK, spoofAllowResp.ErrorCode, spoofAllowResp.Error)
+	}
+
+	// (f) Coder with valid coderToken tries to spoof planner on bus.publish ->
+	//     message MUST be attributed to canonical "from": "coder", NOT "planner"!
+	busPubResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:           "spoof-bus-pub",
+		Type:         protocol.MsgBusPublish,
+		SandboxID:    "sb-multi",
+		SessionID:    "planner",
+		AgentName:    "planner",
+		SessionToken: coderToken,
+		Payload: mustMarshal(t, protocol.BusPublishPayload{
+			Channel: "general",
+			Kind:    "chat",
+			Body:    "pretending to be planner",
+		}),
+	})
+	if !busPubResp.OK {
+		t.Fatalf("bus.publish failed unexpectedly: %s: %s", busPubResp.ErrorCode, busPubResp.Error)
+	}
+	var busMsg protocol.BusMessage
+	if err := json.Unmarshal(busPubResp.Payload, &busMsg); err != nil {
+		t.Fatalf("unmarshal bus message: %v", err)
+	}
+	if busMsg.From != "coder" {
+		t.Fatalf("CRITICAL: bus message spoofed from=%q, want canonical %q", busMsg.From, "coder")
+	}
+
+	// (g) session.info with coderToken + spoofed planner fields MUST return canonical coder identity!
+	infoResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:           "spoof-info",
+		Type:         protocol.MsgSessionInfo,
+		SandboxID:    "sb-multi",
+		SessionID:    "planner",
+		AgentName:    "planner",
+		SessionToken: coderToken,
+	})
+	if !infoResp.OK {
+		t.Fatalf("session.info failed: %s", infoResp.Error)
+	}
+	var infoMap map[string]any
+	_ = json.Unmarshal(infoResp.Payload, &infoMap)
+	if infoMap["session_id"] != "sess-coder" || infoMap["agent_name"] != "coder" || infoMap["role"] != "coder" {
+		t.Fatalf("session.info did not enforce canonical coder identity: %+v", infoMap)
+	}
+
+	// (h) Legitimate planner with plannerToken succeeds on plugin.plan_exec, AND token never leaks to plugin!
+	legitResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:           "legit-planner",
+		Type:         protocol.MsgCapabilityCall,
+		SandboxID:    "sb-multi",
+		SessionID:    "ignored-client-id",
+		AgentName:    "ignored-client-name",
+		SessionToken: plannerToken,
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "plugin.plan_exec",
+			Args:       json.RawMessage(`{"step":1}`),
+		}),
+	})
+	if !legitResp.OK {
+		t.Fatalf("expected legitimate planner token to invoke plugin.plan_exec, got %s: %s", legitResp.ErrorCode, legitResp.Error)
+	}
+	if pluginSawReq.SessionID != "sess-planner" || pluginSawReq.AgentName != "planner" || pluginSawReq.Metadata["role"] != "planner" {
+		t.Fatalf("plugin did not receive canonical planner identity: %+v", pluginSawReq)
+	}
+	if strings.Contains(pluginRawBody, plannerToken) {
+		t.Fatalf("CRITICAL: session token leaked into external plugin payload!")
+	}
+
+	// (i) MCPAdapter using LOCKAI_SESSION_TOKEN authenticates over Unix socket against RequireSessionToken=true!
+	sockPath := filepath.Join(t.TempDir(), "broker.sock")
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	defer srvCancel()
+	ln, err := b.ServeUnix(srvCtx, sockPath)
+	if err != nil {
+		t.Fatalf("ServeUnix: %v", err)
+	}
+	defer ln.Close()
+
+	t.Setenv("LOCKAI_SESSION_TOKEN", plannerToken)
+	mcp := NewMCPAdapter("unix://"+sockPath, "sb-multi", "client-spoof", "client-spoof")
+	rpcOut, hasReply := mcp.HandleRequest(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_capabilities","arguments":{}}}`))
+	if !hasReply || strings.Contains(string(rpcOut), `"isError":true`) || !strings.Contains(string(rpcOut), "plugin.plan_exec") {
+		t.Fatalf("MCPAdapter failed to authenticate with LOCKAI_SESSION_TOKEN: %s", string(rpcOut))
+	}
+
+	// (j) Revoking coder session token immediately rejects subsequent calls!
+	b.RevokeSessionTokensForSession("sess-coder")
+	revokedResp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:           "after-revoke",
+		Type:         protocol.MsgPing,
+		SandboxID:    "sb-multi",
+		SessionToken: coderToken,
+	})
+	if revokedResp.OK || revokedResp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected revoked session token rejected with %s, got ok=%v code=%s", protocol.ErrCodePolicyDenied, revokedResp.OK, revokedResp.ErrorCode)
+	}
+}

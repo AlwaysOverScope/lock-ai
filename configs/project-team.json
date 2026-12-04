@@ -1,0 +1,27 @@
+{
+  "sandbox": {
+    "name": "dev-team",
+    "driver": "auto",
+    "seed_dir": ".",
+    "policy_path": "configs/dev-project-policy.yaml",
+    "use_landlock": false
+  },
+  "sessions": [
+    {
+      "name": "planner",
+      "role": "planner",
+      "cmd": ["/bin/sh"]
+    },
+    {
+      "name": "coder",
+      "role": "coder",
+      "cmd": ["/bin/sh"]
+    },
+    {
+      "name": "reviewer",
+      "role": "reviewer",
+      "cmd": ["/bin/sh"]
+    }
+  ],
+  "plugins": []
+}

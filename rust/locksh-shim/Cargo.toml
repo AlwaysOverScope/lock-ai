@@ -1,0 +1,18 @@
+[package]
+name = "locksh-shim"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust pre-exec Linux kernel security enforcer (no_new_privs, caps, Landlock, seccomp-bpf) for lock-ai MicroVM / locked shells"
+
+[[bin]]
+name = "locksh-shim"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
