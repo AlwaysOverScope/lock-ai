@@ -572,10 +572,12 @@ func (o *Orchestrator) CreateSandbox(ctx context.Context, req CreateSandboxReque
 	}
 
 	// Validate & canonicalize SeedDir and all ReadOnlyMounts sources against
-	// policy deny_paths and sensitive host paths before touching disk or launching runtime.
+	// policy deny_paths, daemon state/export/plugin dirs, and sensitive host paths
+	// before touching disk or launching runtime.
+	mountDenyPaths := o.hostMountDenyPaths(pol.Filesystem.DenyPaths)
 	validatedSeedDir := strings.TrimSpace(req.SeedDir)
 	if validatedSeedDir != "" {
-		canonSeed, seedErr := validateHostMountSource("seed_dir", validatedSeedDir, pol.Filesystem.DenyPaths)
+		canonSeed, seedErr := validateHostMountSource("seed_dir", validatedSeedDir, mountDenyPaths)
 		if seedErr != nil {
 			return nil, seedErr
 		}
@@ -589,7 +591,7 @@ func (o *Orchestrator) CreateSandbox(ctx context.Context, req CreateSandboxReque
 			if strings.TrimSpace(m.Source) == "" {
 				continue
 			}
-			canonSrc, mErr := validateHostMountSource("read_only_mounts.source", m.Source, pol.Filesystem.DenyPaths)
+			canonSrc, mErr := validateHostMountSource("read_only_mounts.source", m.Source, mountDenyPaths)
 			if mErr != nil {
 				return nil, mErr
 			}
@@ -720,6 +722,11 @@ func (o *Orchestrator) CreateSandbox(ctx context.Context, req CreateSandboxReque
 		if err := proxy.StartUnix(proxySock); err != nil {
 			cleanupOnErr()
 			return nil, fmt.Errorf("start sandbox egress proxy: %w", err)
+		}
+		if tcpErr := proxy.StartTCP("127.0.0.1:0"); tcpErr == nil {
+			if tcpAddr := proxy.TCPAddr(); tcpAddr != "" {
+				brk.SetProxyURL("http://" + tcpAddr)
+			}
 		}
 		ms.Proxy = proxy
 	}
@@ -1064,6 +1071,27 @@ func (o *Orchestrator) SpawnSession(ctx context.Context, sandboxID string, req S
 	}
 
 	polSnap := sb.Policy.Snapshot()
+	// Re-validate ReadOnlyMounts against current policy deny_paths and daemon state dirs
+	// before spawning each session to defeat symlink swaps or live deny_paths updates.
+	if len(specCopy.ReadOnlyMounts) > 0 {
+		mountDenyPaths := o.hostMountDenyPaths(polSnap.Filesystem.DenyPaths)
+		mountsCopy := make([]runtime.Mount, len(specCopy.ReadOnlyMounts))
+		copy(mountsCopy, specCopy.ReadOnlyMounts)
+		for i, m := range mountsCopy {
+			if strings.TrimSpace(m.Source) == "" {
+				continue
+			}
+			canonSrc, mErr := validateHostMountSource("read_only_mounts.source", m.Source, mountDenyPaths)
+			if mErr != nil {
+				if sb.Broker != nil {
+					sb.Broker.RevokeSessionToken(sessionToken)
+				}
+				return nil, mErr
+			}
+			mountsCopy[i].Source = canonSrc
+		}
+		specCopy.ReadOnlyMounts = mountsCopy
+	}
 	readOnlyWS := false
 	for _, key := range []string{name, role} {
 		if key == "" {
@@ -1507,12 +1535,26 @@ var alwaysSensitiveHostPaths = []string{
 	"/proc",
 	"/sys",
 	"/dev",
+	"/root",
+	"/run",
+	"/var/run",
 	"~/.ssh",
 	"~/.aws",
 	"~/.gnupg",
 	"~/.kube",
 	"/var/run/docker.sock",
 	"/run/docker.sock",
+}
+
+func (o *Orchestrator) hostMountDenyPaths(policyDenyPaths []string) []string {
+	deny := make([]string, 0, len(policyDenyPaths)+3)
+	for _, p := range []string{o.cfg.StateDir, o.cfg.ExportDir, o.cfg.PluginDir} {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			deny = append(deny, trimmed)
+		}
+	}
+	deny = append(deny, policyDenyPaths...)
+	return deny
 }
 
 func expandHomePath(p, homeDir string) string {

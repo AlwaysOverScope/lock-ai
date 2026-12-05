@@ -105,6 +105,11 @@ write_files:
           udp dport { 53, 67, 68, 123 } accept
           tcp dport 53 accept
 
+          # Block RFC1918, CGNAT, and IPv6 ULA egress from the lockai broker so
+          # brokered requests can never pivot into internal LAN / Proxmox networks.
+          meta skuid "lockai" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject
+          meta skuid "lockai" ip6 daddr fc00::/7 reject
+
           # Allow trusted host broker ('lockai' user) and root (apt/system updates) HTTPS egress.
           # Domain-level allowlisting & secret masking are enforced inside the lock-ai broker.
           meta skuid "lockai" tcp dport { 80, 443 } accept
@@ -145,9 +150,9 @@ write_files:
       Group=lockai
       SupplementaryGroups=kvm
       RuntimeDirectory=lockai
-      RuntimeDirectoryMode=0750
+      RuntimeDirectoryMode=0700
       StateDirectory=lockai
-      StateDirectoryMode=0750
+      StateDirectoryMode=0700
       ConfigurationDirectory=lockai
       ConfigurationDirectoryMode=0750
       WorkingDirectory=/var/lib/lockai
@@ -155,8 +160,9 @@ write_files:
       ExecStart=/usr/local/bin/lockai daemon \
         --listen 127.0.0.1:7700 \
         --state-dir /var/lib/lockai \
-        --run-dir /run/lockai \
-        --policy /etc/lockai/policy.yaml
+        --policy /etc/lockai/policy.yaml \
+        --lockctl /usr/local/bin/lockctl \
+        --shim /usr/local/bin/locksh-shim
       Restart=on-failure
       RestartSec=3s
       StartLimitBurst=5
@@ -175,6 +181,7 @@ write_files:
       LockPersonality=true
       RestrictRealtime=true
       RestrictSUIDSGID=true
+      UMask=0027
       DevicePolicy=closed
       DeviceAllow=/dev/kvm rw
       DeviceAllow=/dev/vhost-vsock rw

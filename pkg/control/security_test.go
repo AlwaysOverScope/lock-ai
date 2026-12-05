@@ -610,3 +610,37 @@ func TestSecurityControlPlaneExecPluginSeedDirAndCSRFHardening(t *testing.T) {
 		t.Fatalf("expected same-origin POST with X-LockAI-CSRF: 1 to succeed, got %d", resp.StatusCode)
 	}
 }
+
+func TestSecurityRound2HostMountsAndHTTPPolicyPath(t *testing.T) {
+	orch, _, ts := newTestControlServer(t, "")
+	ctx := context.Background()
+
+	// 1. StateDir, /root, and /run MUST be rejected as host SeedDir / ReadOnlyMounts sources.
+	for _, badSrc := range []string{orch.Config().StateDir, "/root", "/run"} {
+		_, err := orch.CreateSandbox(ctx, CreateSandboxRequest{
+			Name:    "bad-seed",
+			SeedDir: badSrc,
+		})
+		if err == nil {
+			t.Fatalf("expected CreateSandbox with SeedDir=%q to be rejected", badSrc)
+		}
+	}
+
+	// 2. HTTP POST /api/sandboxes MUST reject policy_path outside StateDir/configs//etc/lockai.
+	outsidePolicy := filepath.Join(t.TempDir(), "outside.yaml")
+	if err := os.WriteFile(outsidePolicy, []byte("name: outside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bodyBytes, _ := json.Marshal(CreateSandboxRequest{
+		Name:       "bad-policy-path",
+		PolicyPath: outsidePolicy,
+	})
+	resp, err := http.Post(ts.URL+"/api/sandboxes", "application/json", bytes.NewReader(bodyBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for outside HTTP policy_path %q, got %d", outsidePolicy, resp.StatusCode)
+	}
+}

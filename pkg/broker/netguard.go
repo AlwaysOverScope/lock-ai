@@ -14,8 +14,14 @@ var (
 	prefixCGNAT       = netip.MustParsePrefix("100.64.0.0/10")
 	prefixThisNet     = netip.MustParsePrefix("0.0.0.0/8")
 	prefixBroadcast   = netip.MustParsePrefix("255.255.255.255/32")
+	prefixBenchmark   = netip.MustParsePrefix("198.18.0.0/15")
 	prefixAWSIPv6IMDS = netip.MustParsePrefix("fd00:ec2::254/128")
 	prefixAlibabaIMDS = netip.MustParsePrefix("100.100.100.200/32")
+	prefixNAT64Well   = netip.MustParsePrefix("64:ff9b::/96")
+	prefixNAT64Local  = netip.MustParsePrefix("64:ff9b:1::/48")
+	prefixIPv4Compat  = netip.MustParsePrefix("::/96")
+	prefix6to4        = netip.MustParsePrefix("2002::/16")
+	prefixSiteLocal   = netip.MustParsePrefix("fec0::/10")
 )
 
 // ssrfBlockedError indicates a connection was rejected by the SSRF / DNS-rebinding guard.
@@ -49,21 +55,27 @@ func isAlwaysBlockedIP(ip netip.Addr) bool {
 		return true
 	}
 	if ip.Is4() {
-		if prefixThisNet.Contains(ip) || prefixBroadcast.Contains(ip) || prefixAlibabaIMDS.Contains(ip) {
+		if prefixThisNet.Contains(ip) || prefixBroadcast.Contains(ip) || prefixAlibabaIMDS.Contains(ip) || prefixBenchmark.Contains(ip) {
 			return true
 		}
 	}
 	if ip.Is6() {
-		if prefixAWSIPv6IMDS.Contains(ip) {
+		if prefixAWSIPv6IMDS.Contains(ip) ||
+			prefixNAT64Well.Contains(ip) ||
+			prefixNAT64Local.Contains(ip) ||
+			prefix6to4.Contains(ip) ||
+			prefixSiteLocal.Contains(ip) ||
+			(prefixIPv4Compat.Contains(ip) && !ip.IsLoopback()) {
 			return true
 		}
 	}
 	return false
 }
 
-// isPrivateOrLoopbackIP returns true for loopback, RFC1918 private, CGNAT, and
-// IPv6 ULA addresses. DNS hostnames resolving to these ranges are always blocked
-// to defeat DNS rebinding and SSRF against localhost / internal infrastructure.
+// isPrivateOrLoopbackIP returns true for loopback, RFC1918 private, CGNAT,
+// benchmarking, NAT64, IPv4-compatible, 6to4, site-local, and IPv6 ULA addresses.
+// DNS hostnames resolving to these ranges are always blocked to defeat DNS
+// rebinding and SSRF against localhost / internal infrastructure.
 func isPrivateOrLoopbackIP(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return true
@@ -72,7 +84,14 @@ func isPrivateOrLoopbackIP(ip netip.Addr) bool {
 	if ip.IsLoopback() || ip.IsPrivate() {
 		return true
 	}
-	if ip.Is4() && prefixCGNAT.Contains(ip) {
+	if ip.Is4() && (prefixCGNAT.Contains(ip) || prefixBenchmark.Contains(ip)) {
+		return true
+	}
+	if ip.Is6() && (prefixNAT64Well.Contains(ip) ||
+		prefixNAT64Local.Contains(ip) ||
+		prefixIPv4Compat.Contains(ip) ||
+		prefix6to4.Contains(ip) ||
+		prefixSiteLocal.Contains(ip)) {
 		return true
 	}
 	return false

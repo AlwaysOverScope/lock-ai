@@ -59,8 +59,14 @@ var (
 	pluginPrefixCGNAT       = netip.MustParsePrefix("100.64.0.0/10")
 	pluginPrefixThisNet     = netip.MustParsePrefix("0.0.0.0/8")
 	pluginPrefixBroadcast   = netip.MustParsePrefix("255.255.255.255/32")
+	pluginPrefixBenchmark   = netip.MustParsePrefix("198.18.0.0/15")
 	pluginPrefixAWSIPv6IMDS = netip.MustParsePrefix("fd00:ec2::254/128")
 	pluginPrefixAlibabaIMDS = netip.MustParsePrefix("100.100.100.200/32")
+	pluginPrefixNAT64Well   = netip.MustParsePrefix("64:ff9b::/96")
+	pluginPrefixNAT64Local  = netip.MustParsePrefix("64:ff9b:1::/48")
+	pluginPrefixIPv4Compat  = netip.MustParsePrefix("::/96")
+	pluginPrefix6to4        = netip.MustParsePrefix("2002::/16")
+	pluginPrefixSiteLocal   = netip.MustParsePrefix("fec0::/10")
 
 	// pluginLookupIPAddr resolves a hostname to IPs; overridable in tests.
 	pluginLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
@@ -81,12 +87,17 @@ func isPluginAlwaysBlockedIP(ip netip.Addr) bool {
 		return true
 	}
 	if ip.Is4() {
-		if pluginPrefixThisNet.Contains(ip) || pluginPrefixBroadcast.Contains(ip) || pluginPrefixAlibabaIMDS.Contains(ip) {
+		if pluginPrefixThisNet.Contains(ip) || pluginPrefixBroadcast.Contains(ip) || pluginPrefixAlibabaIMDS.Contains(ip) || pluginPrefixBenchmark.Contains(ip) {
 			return true
 		}
 	}
 	if ip.Is6() {
-		if pluginPrefixAWSIPv6IMDS.Contains(ip) {
+		if pluginPrefixAWSIPv6IMDS.Contains(ip) ||
+			pluginPrefixNAT64Well.Contains(ip) ||
+			pluginPrefixNAT64Local.Contains(ip) ||
+			pluginPrefix6to4.Contains(ip) ||
+			pluginPrefixSiteLocal.Contains(ip) ||
+			(pluginPrefixIPv4Compat.Contains(ip) && !ip.IsLoopback()) {
 			return true
 		}
 	}
@@ -101,7 +112,14 @@ func isPluginPrivateOrLoopbackIP(ip netip.Addr) bool {
 	if ip.IsLoopback() || ip.IsPrivate() {
 		return true
 	}
-	if ip.Is4() && pluginPrefixCGNAT.Contains(ip) {
+	if ip.Is4() && (pluginPrefixCGNAT.Contains(ip) || pluginPrefixBenchmark.Contains(ip)) {
+		return true
+	}
+	if ip.Is6() && (pluginPrefixNAT64Well.Contains(ip) ||
+		pluginPrefixNAT64Local.Contains(ip) ||
+		pluginPrefixIPv4Compat.Contains(ip) ||
+		pluginPrefix6to4.Contains(ip) ||
+		pluginPrefixSiteLocal.Contains(ip)) {
 		return true
 	}
 	return false
@@ -131,6 +149,13 @@ func pluginSafeDialContext(ctx context.Context, network, addr string) (net.Conn,
 		unmapped := reqIP.Unmap()
 		if isPluginAlwaysBlockedIP(unmapped) {
 			return nil, fmt.Errorf("plugin SSRF guard: destination IP %s is blocked", unmapped)
+		}
+		// Restrict literal-IP private exemption strictly to exact loopback (127.0.0.1 / ::1)
+		// for local plugin sidecars/tests; block all RFC1918, CGNAT, and IPv6 ULA literal IPs.
+		if isPluginPrivateOrLoopbackIP(unmapped) &&
+			unmapped != netip.AddrFrom4([4]byte{127, 0, 0, 1}) &&
+			unmapped != netip.IPv6Loopback() {
+			return nil, fmt.Errorf("plugin SSRF guard: private/non-loopback IP %s is blocked", unmapped)
 		}
 		return dialer.DialContext(ctx, network, net.JoinHostPort(unmapped.String(), port))
 	}

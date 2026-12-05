@@ -97,6 +97,9 @@ pub const BLOCKED_SYSCALLS: &[u32] = &[
     nr::SYS_ACCT,
     nr::SYS_SYSLOG,
     nr::SYS_QUOTACTL,
+    nr::SYS_QUOTACTL_FD,
+    #[cfg(target_arch = "x86_64")]
+    nr::SYS_MODIFY_LDT,
     // New Linux mount API
     nr::SYS_FSOPEN,
     nr::SYS_FSCONFIG,
@@ -371,7 +374,8 @@ mod tests {
     fn test_filter_blocks_all_dangerous_syscalls() {
         for &deny_net in &[false, true] {
             let prog = build_filter(true, deny_net, false);
-            assert_eq!(BLOCKED_SYSCALLS.len(), 41);
+            let expected_blocked = if cfg!(target_arch = "x86_64") { 43 } else { 42 };
+            assert_eq!(BLOCKED_SYSCALLS.len(), expected_blocked);
             assert_eq!(
                 eval_bpf(&prog, nr::AUDIT_ARCH, nr::SYS_CLONE3, 0),
                 SECCOMP_RET_ENOSYS,

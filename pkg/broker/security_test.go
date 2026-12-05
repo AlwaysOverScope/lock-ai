@@ -325,13 +325,32 @@ func TestSecurityEgressProxyHardening(t *testing.T) {
 		t.Fatalf("expected 400 for conflicting CONNECT Host/URL.Host, got %d (%s)", recConnect.Code, recConnect.Body.String())
 	}
 
-	// (d) Hijacked CONNECT tunnels are tracked and force-closed on proxy.Close().
+	// (d) Loopback CONNECT still enforces AllowedConnectPorts, and allowed hijacked CONNECT
+	// tunnels are tracked and force-closed on proxy.Close().
 	eng.AllowDomainLive("127.0.0.1", nil, time.Minute, "", "test", "allow loopback")
 	holdLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer holdLn.Close()
+	// Before adding holdLn's ephemeral port to AllowedConnectPorts, CONNECT to 127.0.0.1:<port> MUST fail (403).
+	blockedConn, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(blockedConn, "CONNECT "+holdLn.Addr().String()+" HTTP/1.1\r\nHost: "+holdLn.Addr().String()+"\r\n\r\n")
+	blockedLine, _ := bufio.NewReader(blockedConn).ReadString('\n')
+	_ = blockedConn.Close()
+	if !strings.Contains(blockedLine, "403") {
+		t.Fatalf("expected 403 for loopback CONNECT to unlisted port, got %q", blockedLine)
+	}
+
+	holdPort := holdLn.Addr().(*net.TCPAddr).Port
+	polWithHold := eng.Snapshot()
+	polWithHold.Network.AllowedConnectPorts = []int{443, holdPort}
+	if _, err := eng.UpdatePolicy(polWithHold, "test", true); err != nil {
+		t.Fatalf("UpdatePolicy(AllowedConnectPorts): %v", err)
+	}
 	serverDone := make(chan struct{})
 	go func() {
 		defer close(serverDone)
@@ -1409,5 +1428,91 @@ func TestSecurityNetguardCloudIMDSAndProxyAllowedConnectPorts(t *testing.T) {
 	_ = conn.Close()
 	if !strings.Contains(statusLine, "403") {
 		t.Fatalf("expected 403 when port 443 not in AllowedConnectPorts=[8443], got %q", statusLine)
+	}
+}
+
+func TestSecurityRound2GitAlternatesEncodingTruncationAndNetguard(t *testing.T) {
+	// 1. prepareSafeGitDir rejects .git/objects/info/alternates and nested symlinks.
+	wsAlt := filepath.Join(t.TempDir(), "ws-alt")
+	if err := os.MkdirAll(filepath.Join(wsAlt, ".git", "objects", "info"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(wsAlt, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsAlt, ".git", "config"), []byte("[core]\n\trepositoryformatversion = 0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsAlt, ".git", "objects", "info", "alternates"), []byte("/etc/secret-repo/.git/objects\n"), 0o644)
+	if safeDir, _, cleanup, err := prepareSafeGitDir(wsAlt); err == nil {
+		cleanup()
+		t.Fatalf("expected prepareSafeGitDir to reject .git/objects/info/alternates, got %s", safeDir)
+	}
+
+	wsSym := filepath.Join(t.TempDir(), "ws-sym")
+	if err := os.MkdirAll(filepath.Join(wsSym, ".git", "refs", "heads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(wsSym, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsSym, ".git", "config"), []byte("[core]\n\trepositoryformatversion = 0\n"), 0o644)
+	if err := os.Symlink("/etc/passwd", filepath.Join(wsSym, ".git", "refs", "heads", "evil")); err != nil {
+		t.Fatal(err)
+	}
+	if safeDir, _, cleanup, err := prepareSafeGitDir(wsSym); err == nil {
+		cleanup()
+		t.Fatalf("expected prepareSafeGitDir to reject nested symlink under .git/refs, got %s", safeDir)
+	}
+
+	// 2. Duplicate / unsupported Content-Encoding headers are rejected.
+	if _, _, _, err := readAndDecodeResponseBody(bytes.NewReader([]byte("hello")), []string{"gzip", "gzip"}, 1024); err == nil {
+		t.Fatalf("expected duplicate Content-Encoding headers rejected")
+	}
+	if _, _, _, err := readAndDecodeResponseBody(bytes.NewReader([]byte("hello")), []string{"gzip, identity"}, 1024); err == nil {
+		t.Fatalf("expected stacked Content-Encoding values rejected")
+	}
+	if _, _, _, err := readAndDecodeResponseBody(bytes.NewReader([]byte("hello")), []string{"br"}, 1024); err == nil {
+		t.Fatalf("expected unknown Content-Encoding br rejected")
+	}
+
+	// 3. RedactAndTruncate prevents secret truncation-boundary leaks.
+	vault := NewSecretVault()
+	secretVal := "sk-secret-token-998877665544"
+	vault.Set("tok", secretVal)
+	// Secret starts at byte 8 and straddles maxBytes=16.
+	payload := []byte("prefix::" + secretVal + "::suffix")
+	out, truncated := vault.RedactAndTruncate(payload, 16)
+	if !truncated {
+		t.Fatalf("expected payload to be marked truncated")
+	}
+	if strings.Contains(string(out), "sk-secret") {
+		t.Fatalf("partial secret prefix leaked across truncation boundary: %q", string(out))
+	}
+
+	// 4. validateRemoteURLs rejects non-22 ssh:// ports before hitting policy/DNS.
+	pol := policy.DefaultPolicy()
+	pol.Network.AllowDomains = []policy.DomainRule{{Domain: "github.com"}}
+	eng := policy.NewEngine(pol, nil)
+	brk := New(Config{Engine: eng})
+	remotes := map[string]*gitRemoteConfig{
+		"origin": {URLs: []string{"ssh://github.com:2222/org/repo.git"}},
+	}
+	err := brk.validateRemoteURLs(context.Background(), protocol.Envelope{SandboxID: "sb", SessionID: "s1"}, "coder", remotes, "origin", false)
+	if err == nil || !strings.Contains(err.Error(), "2222") {
+		t.Fatalf("expected non-22 ssh:// port rejected, got %v", err)
+	}
+
+	// 5. Netguard blocks NAT64, IPv4-compat, 6to4, site-local, and benchmarking ranges.
+	for _, addr := range []string{
+		"64:ff9b::127.0.0.1",
+		"64:ff9b:1::10.0.0.1",
+		"2002:7f00:0001::1",
+		"fec0::1",
+		"198.18.0.1",
+		"::127.0.0.1",
+	} {
+		ip := netip.MustParseAddr(addr)
+		if !isAlwaysBlockedIP(ip) || !isPrivateOrLoopbackIP(ip) {
+			t.Fatalf("expected special/translation IP %s blocked by netguard", addr)
+		}
+	}
+	// ::1 loopback must NOT be in isAlwaysBlockedIP so explicit loopback tests keep working.
+	if isAlwaysBlockedIP(netip.MustParseAddr("::1")) {
+		t.Fatalf("expected ::1 not unconditionally blocked by isAlwaysBlockedIP")
 	}
 }

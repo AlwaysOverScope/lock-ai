@@ -107,7 +107,8 @@ func (m *Manager) Submit(ctx context.Context, sandboxID, sessionID, agentName st
 		meta = make(map[string]string, len(p.Metadata))
 		for k, v := range p.Metadata {
 			switch strings.ToLower(strings.TrimSpace(k)) {
-			case "grant_kind", "permission_type", "grant_id", "grant_target", "grant_ids":
+			case "grant_kind", "permission_type", "grant_id", "grant_target", "grant_ids",
+				"methods", "remote", "branch":
 				continue
 			}
 			meta[k] = v
@@ -510,15 +511,11 @@ func (m *Manager) applyPermissionGrant(req *AgentRequest, actor, note string, tt
 	}
 
 	grantKind, target := classifyPermissionTarget(req.Target)
-	var methods []string
-	if rawMethods := strings.TrimSpace(req.Metadata["methods"]); rawMethods != "" {
-		for _, part := range strings.Split(rawMethods, ",") {
-			if p := strings.ToUpper(strings.TrimSpace(part)); p != "" {
-				methods = append(methods, p)
-			}
-		}
-	}
-
+	// Security (LCK-R2-H5): Never derive HTTP methods or git remote/branch
+	// grant targets from untrusted agent-supplied Metadata. Agent-initiated
+	// domain grants default strictly to read-only GET/HEAD, and git push
+	// branch grants must be visibly specified in req.Target (e.g.
+	// "git_push:origin:feat/branch") so operators review the exact target.
 	var applied []policy.TempGrant
 	appendIfValid := func(g policy.TempGrant) {
 		if g.ID != "" {
@@ -527,27 +524,13 @@ func (m *Manager) applyPermissionGrant(req *AgentRequest, actor, note string, tt
 	}
 	switch grantKind {
 	case policy.GrantKindDomain:
-		appendIfValid(m.engine.AllowDomainLive(target, methods, ttl, sessionID, actor, reason))
+		appendIfValid(m.engine.AllowDomainLive(target, []string{"GET", "HEAD"}, ttl, sessionID, actor, reason))
 	case policy.GrantKindGitPush:
 		appendIfValid(m.engine.AllowGitPushLive(target, ttl, sessionID, actor, reason))
 		// Also grant the git.push capability so capability gate passes smoothly.
 		appendIfValid(m.engine.AllowCapabilityLive("git.push", ttl, sessionID, actor, reason))
 	default:
 		appendIfValid(m.engine.AllowCapabilityLive(target, ttl, sessionID, actor, reason))
-		// If approving "git.push" with branch/remote metadata, also install a git_push grant.
-		if strings.EqualFold(target, "git.push") {
-			branch := strings.TrimSpace(req.Metadata["branch"])
-			remote := strings.TrimSpace(req.Metadata["remote"])
-			if branch != "" || remote != "" {
-				gitTarget := branch
-				if remote != "" && branch != "" {
-					gitTarget = remote + ":" + branch
-				} else if remote != "" {
-					gitTarget = remote + ":*"
-				}
-				appendIfValid(m.engine.AllowGitPushLive(gitTarget, ttl, sessionID, actor, reason))
-			}
-		}
 	}
 	return applied
 }

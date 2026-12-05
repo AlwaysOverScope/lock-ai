@@ -87,14 +87,13 @@ func TestPermissionRequestLiveApprovalGrantsPolicy(t *testing.T) {
 		t.Fatalf("expected docs.rs denied for other session")
 	}
 
-	// 2. Capability + git_push permission request -> Approve -> both capability and branch push granted.
+	// 2. Explicit git_push permission request -> Approve -> both capability and branch push granted.
 	gitReq, err := mgr.Submit(context.Background(), "sb-1", "sess-coder", "coder", protocol.AgentRequestPayload{
 		Kind:          protocol.RequestKindPermission,
 		Title:         "Push feature branch",
 		Justification: "Ready for PR review",
-		Target:        "git.push",
+		Target:        "git_push:origin:feat/auth",
 		Scope:         "sandbox",
-		Metadata:      map[string]string{"remote": "origin", "branch": "feat/auth"},
 	})
 	if err != nil {
 		t.Fatalf("Submit git.push permission: %v", err)
@@ -826,20 +825,18 @@ func TestSecurityMetadataGrantKindStripAndPluginSSRFUnixChecks(t *testing.T) {
 			"grant_kind":      policy.GrantKindCapability,
 			"permission_type": policy.GrantKindGitPush,
 			"grant_id":        "forged-grant",
-			"methods":         "GET",
+			"methods":         "POST,DELETE",
+			"remote":          "origin",
+			"branch":          "feat/hijack",
 		},
 	})
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
-	if _, has := ar.Metadata["grant_kind"]; has {
-		t.Fatalf("reserved metadata key grant_kind was not stripped on Submit")
-	}
-	if _, has := ar.Metadata["permission_type"]; has {
-		t.Fatalf("reserved metadata key permission_type was not stripped on Submit")
-	}
-	if _, has := ar.Metadata["grant_id"]; has {
-		t.Fatalf("reserved metadata key grant_id was not stripped on Submit")
+	for _, reservedKey := range []string{"grant_kind", "permission_type", "grant_id", "methods", "remote", "branch"} {
+		if _, has := ar.Metadata[reservedKey]; has {
+			t.Fatalf("reserved metadata key %s was not stripped on Submit", reservedKey)
+		}
 	}
 
 	approved, err := mgr.Approve(ar.ID, "operator", "ok", time.Minute)
@@ -849,11 +846,26 @@ func TestSecurityMetadataGrantKindStripAndPluginSSRFUnixChecks(t *testing.T) {
 	if approved.Metadata["grant_kind"] != policy.GrantKindDomain {
 		t.Fatalf("expected docs.rs classified strictly as domain grant, got %q", approved.Metadata["grant_kind"])
 	}
+	if dec := eng.CheckDomain("sb-1", "s1", "attacker", "docs.rs", "POST"); dec.Allowed {
+		t.Fatalf("expected agent-supplied POST method ignored; domain request must stay read-only")
+	}
 
-	// 2. Plugin HTTP SSRF dialer blocks metadata IPs and DNS names resolving to private/loopback IPs.
-	for _, blockedAddr := range []string{"169.254.169.254:80", "[fd00:ec2::254]:80", "100.100.100.200:80"} {
+	// 2. Plugin HTTP SSRF dialer blocks metadata, RFC1918, NAT64/6to4/benchmarking IPs and DNS rebinding.
+	for _, blockedAddr := range []string{
+		"169.254.169.254:80",
+		"[fd00:ec2::254]:80",
+		"100.100.100.200:80",
+		"10.0.0.1:80",
+		"192.168.1.1:80",
+		"198.18.0.1:80",
+		"[64:ff9b::127.0.0.1]:80",
+		"[64:ff9b:1::10.0.0.1]:80",
+		"[2002:7f00:0001::1]:80",
+		"[fec0::1]:80",
+		"[::127.0.0.1]:80",
+	} {
 		if _, err := pluginSafeDialContext(context.Background(), "tcp", blockedAddr); err == nil {
-			t.Fatalf("expected pluginSafeDialContext to block metadata address %s", blockedAddr)
+			t.Fatalf("expected pluginSafeDialContext to block private/special address %s", blockedAddr)
 		}
 	}
 	origLookup := pluginLookupIPAddr

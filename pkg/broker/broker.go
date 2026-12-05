@@ -96,6 +96,7 @@ type Config struct {
 	EmitLogPath          string      // Optional JSONL file to persist emitted outputs on host
 	SocketMode           os.FileMode // Permissions for ServeUnix socket (default 0600)
 	HTTPTransport        http.RoundTripper
+	ProxyURL             string // Optional HTTP egress proxy URL used by networked git.fetch/git.push to pin DNS via SafeDialContext
 }
 
 // Broker is the trusted host-side supervisor and external access gateway.
@@ -118,6 +119,9 @@ type Broker struct {
 	emitLogPath          string
 	socketMode           os.FileMode
 	httpTransport        http.RoundTripper
+
+	proxyMu  sync.RWMutex
+	proxyURL string
 
 	rateLimiter *sandboxRateLimiter
 
@@ -173,6 +177,7 @@ func New(cfg Config) *Broker {
 		emitLogPath:          cfg.EmitLogPath,
 		socketMode:           mode,
 		httpTransport:        cfg.HTTPTransport,
+		proxyURL:             strings.TrimSpace(cfg.ProxyURL),
 		rateLimiter:          newSandboxRateLimiter(),
 		sessionTokens:        make(map[string]SessionIdentity),
 		activeConns:          make(map[net.Conn]struct{}),
@@ -259,6 +264,23 @@ func (b *Broker) Requests() *requests.Manager { return b.requests }
 
 // Plugins returns the Broker's external PluginRegistry (may be nil).
 func (b *Broker) Plugins() *requests.PluginRegistry { return b.plugins }
+
+// SetProxyURL configures an HTTP egress proxy URL (e.g. "http://127.0.0.1:PORT")
+// for host-mediated git.fetch/git.push HTTPS connections so SafeDialContext pins
+// resolved IPs and eliminates DNS rebinding TOCTOU windows.
+func (b *Broker) SetProxyURL(rawURL string) {
+	b.proxyMu.Lock()
+	b.proxyURL = strings.TrimSpace(rawURL)
+	b.proxyMu.Unlock()
+}
+
+// ProxyURL returns the configured HTTP egress proxy URL, or "" if unset.
+func (b *Broker) ProxyURL() string {
+	b.proxyMu.RLock()
+	u := b.proxyURL
+	b.proxyMu.RUnlock()
+	return u
+}
 
 // Metrics returns a snapshot of the broker's atomic operational counters.
 func (b *Broker) Metrics() BrokerMetrics {

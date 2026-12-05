@@ -17,7 +17,15 @@ import (
 // detects a critical risk finding and forceCritical is false.
 var ErrCriticalPolicyBlocked = errors.New("policy update blocked by prover: critical risk detected")
 
-var policyPrefixCGNAT = netip.MustParsePrefix("100.64.0.0/10")
+var (
+	policyPrefixCGNAT      = netip.MustParsePrefix("100.64.0.0/10")
+	policyPrefixBenchmark  = netip.MustParsePrefix("198.18.0.0/15")
+	policyPrefixNAT64Well  = netip.MustParsePrefix("64:ff9b::/96")
+	policyPrefixNAT64Local = netip.MustParsePrefix("64:ff9b:1::/48")
+	policyPrefixIPv4Compat = netip.MustParsePrefix("::/96")
+	policyPrefix6to4       = netip.MustParsePrefix("2002::/16")
+	policyPrefixSiteLocal  = netip.MustParsePrefix("fec0::/10")
+)
 
 // Decision is the result of evaluating a security check against the active policy.
 type Decision struct {
@@ -162,8 +170,14 @@ func ValidateGrant(grant TempGrant) error {
 		if target == "" {
 			return fmt.Errorf("%w: empty git_push target", ErrInvalidGrant)
 		}
-		if target == "*" || target == "*:*" || target == ":*" {
+		if target == "*" || target == "*:*" || target == ":*" || strings.HasSuffix(target, ":*") || strings.Trim(target, "*: ") == "" {
 			return fmt.Errorf("%w: wildcard git_push target %q is not allowed", ErrInvalidGrant, grant.Target)
+		}
+		if idx := strings.IndexByte(target, ':'); idx >= 0 {
+			branchPart := strings.TrimSpace(target[idx+1:])
+			if branchPart == "" || strings.Trim(branchPart, "*") == "" {
+				return fmt.Errorf("%w: wildcard git_push target %q is not allowed", ErrInvalidGrant, grant.Target)
+			}
 		}
 		return nil
 	default:
@@ -1017,7 +1031,14 @@ func isPrivateOrLoopbackIPAddr(ip netip.Addr) bool {
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
 		return true
 	}
-	if ip.Is4() && policyPrefixCGNAT.Contains(ip) {
+	if ip.Is4() && (policyPrefixCGNAT.Contains(ip) || policyPrefixBenchmark.Contains(ip)) {
+		return true
+	}
+	if ip.Is6() && (policyPrefixNAT64Well.Contains(ip) ||
+		policyPrefixNAT64Local.Contains(ip) ||
+		policyPrefixIPv4Compat.Contains(ip) ||
+		policyPrefix6to4.Contains(ip) ||
+		policyPrefixSiteLocal.Contains(ip)) {
 		return true
 	}
 	return false

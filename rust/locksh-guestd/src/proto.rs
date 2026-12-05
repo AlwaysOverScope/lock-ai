@@ -655,6 +655,7 @@ pub struct ExecRequest {
     pub rows: u16,
     pub use_shim: bool,
     pub use_landlock: bool,
+    pub read_only_workspace: bool,
 }
 
 impl Default for ExecRequest {
@@ -667,6 +668,7 @@ impl Default for ExecRequest {
             rows: DEFAULT_ROWS,
             use_shim: true,
             use_landlock: false,
+            read_only_workspace: false,
         }
     }
 }
@@ -699,8 +701,8 @@ impl ExecRequest {
         use std::fmt::Write as _;
         let _ = write!(
             out,
-            ",\"cols\":{},\"rows\":{},\"use_shim\":{},\"use_landlock\":{}}}",
-            self.cols, self.rows, self.use_shim, self.use_landlock
+            ",\"cols\":{},\"rows\":{},\"use_shim\":{},\"use_landlock\":{},\"read_only_workspace\":{}}}",
+            self.cols, self.rows, self.use_shim, self.use_landlock, self.read_only_workspace
         );
         out
     }
@@ -768,6 +770,12 @@ impl ExecRequest {
                 ProtoError("ExecRequest 'use_landlock' must be a bool".to_string())
             })?,
         };
+        let read_only_workspace = match obj.get("read_only_workspace") {
+            None | Some(JsonValue::Null) => false,
+            Some(v) => v.as_bool().ok_or_else(|| {
+                ProtoError("ExecRequest 'read_only_workspace' must be a bool".to_string())
+            })?,
+        };
 
         Ok(Self {
             cmd,
@@ -777,6 +785,7 @@ impl ExecRequest {
             rows,
             use_shim,
             use_landlock,
+            read_only_workspace,
         })
     }
 }
@@ -1047,6 +1056,7 @@ mod tests {
             rows: 40,
             use_shim: true,
             use_landlock: true,
+            read_only_workspace: true,
         };
         let json = req.to_json();
         let decoded = ExecRequest::from_json(&json).unwrap();
@@ -1061,6 +1071,7 @@ mod tests {
         assert_eq!(minimal.rows, DEFAULT_ROWS);
         assert!(minimal.use_shim);
         assert!(!minimal.use_landlock);
+        assert!(!minimal.read_only_workspace);
 
         // Empty cmd rejected
         assert!(ExecRequest::from_json(r#"{"cmd":[]}"#).is_err());

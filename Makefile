@@ -18,9 +18,9 @@ build-go:
 
 build-rust:
 	@mkdir -p $(BIN_DIR)
-	cd rust/locksh-shim && cargo build --release
+	cd rust/locksh-shim && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release
 	cp rust/locksh-shim/target/release/locksh-shim $(SHIM_BIN)
-	cd rust/locksh-guestd && cargo build --release
+	cd rust/locksh-guestd && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release
 	cp rust/locksh-guestd/target/release/locksh-guestd $(GUESTD_BIN)
 	@ls -lh $(SHIM_BIN) $(GUESTD_BIN)
 

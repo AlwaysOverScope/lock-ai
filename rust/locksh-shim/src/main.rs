@@ -254,13 +254,17 @@ fn run_check() -> i32 {
 }
 
 fn run_exec(cfg: Config) -> i32 {
-    // 1. Always lock in PR_SET_NO_NEW_PRIVS and clear PR_SET_DUMPABLE before anything else.
+    // 1. Always lock in PR_SET_NO_NEW_PRIVS, clear PR_SET_DUMPABLE, and zero RLIMIT_CORE before anything else.
     if let Err(e) = caps::set_no_new_privs() {
         eprintln!("locksh-shim: PR_SET_NO_NEW_PRIVS failed: {}", e);
         return 1;
     }
     if let Err(e) = caps::clear_dumpable() {
         eprintln!("locksh-shim: warning: PR_SET_DUMPABLE(0) failed: {}", e);
+    }
+    if let Err(e) = rlimits::disable_core_dumps() {
+        eprintln!("locksh-shim: failed to set RLIMIT_CORE=0: {}", e);
+        return 1;
     }
 
     // 2. Drop all capabilities if requested.

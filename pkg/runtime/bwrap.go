@@ -162,10 +162,19 @@ func (d *BwrapDriver) shimSupportsRlimits(shimPath string) bool {
 }
 
 var reservedMountTargets = []string{
+	"/usr",
+	"/usr/local",
 	"/usr/local/bin",
+	"/bin",
+	"/sbin",
+	"/lib",
+	"/lib64",
+	"/etc",
+	"/run",
 	"/run/lockai",
 	"/proc",
 	"/dev",
+	"/tmp",
 	"/workspace",
 }
 
@@ -216,7 +225,9 @@ func validateSpecAndCommand(spec SandboxSpec, cmd CommandSpec) error {
 			return fmt.Errorf("read_only_mount target %q targets reserved root path", m.Target)
 		}
 		for _, reserved := range reservedMountTargets {
-			if cleanTarget == reserved || strings.HasPrefix(cleanTarget, reserved+"/") {
+			if cleanTarget == reserved ||
+				strings.HasPrefix(cleanTarget, reserved+"/") ||
+				strings.HasPrefix(reserved, cleanTarget+"/") {
 				return fmt.Errorf("read_only_mount target %q conflicts with reserved path %q", m.Target, reserved)
 			}
 		}
@@ -423,13 +434,13 @@ func (d *BwrapDriver) BuildArgs(info *SandboxInfo, spec SandboxSpec, cmd Command
 		envMap["LOCKAI_LANDLOCK"] = "1"
 	}
 	for k, v := range spec.ExtraEnv {
-		if isProtectedEnvKey(k) {
+		if isBlockedEnvEntry(k, v) {
 			continue
 		}
 		envMap[k] = v
 	}
 	for k, v := range cmd.Env {
-		if isProtectedEnvKey(k) {
+		if isBlockedEnvEntry(k, v) {
 			continue
 		}
 		envMap[k] = v
@@ -640,12 +651,65 @@ func appendSocketMounts(args []string, spec SandboxSpec) []string {
 }
 
 func isProtectedEnvKey(k string) bool {
-	switch k {
-	case "LOCKAI_SANDBOX_ID", "LOCKAI_BROKER", "LOCKAI_SESSION_TOKEN", "HOME":
+	trimmed := strings.TrimSpace(k)
+	if trimmed == "" || strings.ContainsAny(trimmed, "=\x00") {
+		return true
+	}
+	upper := strings.ToUpper(trimmed)
+	if strings.HasPrefix(upper, "LD_") {
+		return true
+	}
+	switch upper {
+	case "LOCKAI_SANDBOX_ID",
+		"LOCKAI_SESSION_ID",
+		"LOCKAI_AGENT_NAME",
+		"LOCKAI_ROLE",
+		"LOCKAI_BROKER",
+		"LOCKAI_SESSION_TOKEN",
+		"LOCKAI_PROXY_SOCK",
+		"LOCKAI_LANDLOCK",
+		"HOME",
+		"GCONV_PATH",
+		"LOCPATH",
+		"NLSPATH",
+		"HOSTALIASES",
+		"MALLOC_TRACE",
+		"RESOLV_HOST_CONF",
+		"GETCONF_DIR",
+		"GLIBC_TUNABLES",
+		"LOCALDOMAIN",
+		"RES_OPTIONS",
+		"NIS_PATH",
+		"IFS",
+		"ENV",
+		"BASH_ENV",
+		"SHELLOPTS",
+		"PS4",
+		"CDPATH",
+		"GLOBIGNORE":
 		return true
 	default:
 		return false
 	}
+}
+
+func isBlockedEnvEntry(k, v string) bool {
+	if isProtectedEnvKey(k) {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(k), "TMPDIR") {
+		if strings.ContainsRune(v, 0) {
+			return true
+		}
+		clean := filepath.Clean(strings.TrimSpace(v))
+		if clean != "/tmp" &&
+			!strings.HasPrefix(clean, "/tmp/") &&
+			clean != "/workspace" &&
+			!strings.HasPrefix(clean, "/workspace/") {
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeHostname(id string) string {

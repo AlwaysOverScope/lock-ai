@@ -32,13 +32,14 @@ const (
 // Note that UseShim and UseLandlock omit `omitempty` so false is always serialized explicitly
 // (locksh-guestd defaults an omitted `use_shim` field to true).
 type GuestExecRequest struct {
-	Cmd         []string          `json:"cmd"`
-	Cwd         string            `json:"cwd,omitempty"`
-	Env         map[string]string `json:"env,omitempty"`
-	Cols        uint16            `json:"cols,omitempty"`
-	Rows        uint16            `json:"rows,omitempty"`
-	UseShim     bool              `json:"use_shim"`
-	UseLandlock bool              `json:"use_landlock"`
+	Cmd               []string          `json:"cmd"`
+	Cwd               string            `json:"cwd,omitempty"`
+	Env               map[string]string `json:"env,omitempty"`
+	Cols              uint16            `json:"cols,omitempty"`
+	Rows              uint16            `json:"rows,omitempty"`
+	UseShim           bool              `json:"use_shim"`
+	UseLandlock       bool              `json:"use_landlock"`
+	ReadOnlyWorkspace bool              `json:"read_only_workspace"`
 }
 
 type hostStdinFrame struct {
@@ -392,29 +393,31 @@ func buildGuestExecRequest(info *SandboxInfo, spec SandboxSpec, cmd CommandSpec,
 	if cmd.SessionToken != "" {
 		envMap["LOCKAI_SESSION_TOKEN"] = cmd.SessionToken
 	}
-	if spec.UseLandlock {
+	useLandlock := spec.UseLandlock || cmd.ReadOnlyWorkspace
+	if useLandlock {
 		envMap["LOCKAI_LANDLOCK"] = "1"
 	}
 	for k, v := range spec.ExtraEnv {
-		if k == "" || isProtectedEnvKey(k) {
+		if isBlockedEnvEntry(k, v) {
 			continue
 		}
 		envMap[k] = v
 	}
 	for k, v := range cmd.Env {
-		if k == "" || isProtectedEnvKey(k) {
+		if isBlockedEnvEntry(k, v) {
 			continue
 		}
 		envMap[k] = v
 	}
 
 	return GuestExecRequest{
-		Cmd:         cmdArgs,
-		Cwd:         workDir,
-		Env:         envMap,
-		Cols:        cols,
-		Rows:        rows,
-		UseShim:     true,
-		UseLandlock: spec.UseLandlock,
+		Cmd:               cmdArgs,
+		Cwd:               workDir,
+		Env:               envMap,
+		Cols:              cols,
+		Rows:              rows,
+		UseShim:           true,
+		UseLandlock:       useLandlock,
+		ReadOnlyWorkspace: cmd.ReadOnlyWorkspace,
 	}
 }

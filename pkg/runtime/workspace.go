@@ -31,6 +31,9 @@ const (
 	// MaxCheckpointFiles caps total entries written or extracted during Checkpoint/Restore.
 	MaxCheckpointFiles = 50_000
 
+	// Linux O_PATH constant (identical on x86_64 and aarch64) for symlink-safe openat().
+	linuxOPath = 0o10000000
+
 	// maxSymlinkHops matches Linux SYMLOOP_MAX to stop symlink loops and deep indirection.
 	maxSymlinkHops = 40
 )
@@ -760,6 +763,13 @@ func copyFileBetweenRoots(srcRoot, dstRoot *os.Root, rel string, perm os.FileMod
 		return err
 	}
 	defer src.Close()
+	srcInfo, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return fmt.Errorf("refusing to copy non-regular file %q", rel)
+	}
 
 	if perm == 0 {
 		perm = 0o644
@@ -824,15 +834,16 @@ func clearRootContents(r *os.Root) error {
 			continue
 		}
 
-		// Ensure read-only directories created inside sandbox can still be cleaned up.
+		// Ensure read-only directories created inside sandbox can still be cleaned up
+		// without ever following a symlink on the host filesystem.
 		if st.Mode().Perm()&0o700 != 0o700 {
 			if subFile, openErr := r.Open(name); openErr == nil {
 				_ = subFile.Chmod(0o755)
 				_ = subFile.Close()
 			} else if errors.Is(openErr, os.ErrPermission) {
-				// Fallback for 0o000 directories where Open() gets EACCES; Lstat already
-				// verified `name` is a real directory inside r.
-				_ = os.Chmod(filepath.Join(r.Name(), name), 0o755)
+				// Fallback for 0o000 directories where Open() gets EACCES: open with
+				// O_PATH|O_NOFOLLOW|O_DIRECTORY relative to r and chmod the pinned fd.
+				_ = rootChmodDirNoFollow(r, name, 0o755)
 			}
 		}
 
@@ -850,6 +861,32 @@ func clearRootContents(r *os.Root) error {
 		}
 	}
 	return nil
+}
+
+func rootChmodDirNoFollow(r *os.Root, name string, mode os.FileMode) error {
+	parent, err := r.Open(".")
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+
+	namePtr, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	flags := uintptr(linuxOPath | syscall.O_NOFOLLOW | syscall.O_DIRECTORY | syscall.O_CLOEXEC)
+	fd, _, errno := syscall.Syscall6(
+		syscall.SYS_OPENAT,
+		parent.Fd(),
+		uintptr(unsafe.Pointer(namePtr)),
+		flags,
+		0, 0, 0,
+	)
+	if errno != 0 {
+		return errno
+	}
+	defer syscall.Close(int(fd))
+	return os.Chmod(fmt.Sprintf("/proc/self/fd/%d", int(fd)), mode)
 }
 
 func rootMkdirAll(r *os.Root, rel string, perm os.FileMode) error {
