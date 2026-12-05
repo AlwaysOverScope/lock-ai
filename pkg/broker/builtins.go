@@ -667,6 +667,27 @@ func prepareSafeGitDir(workspace string) (string, map[string]*gitRemoteConfig, f
 			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf(".git/%s must be a regular file", entry.name)}
 		}
 		target := filepath.Join(absWS, ".git", entry.name)
+		// Git's `is_git_directory()` treats a symlinked HEAD as a legacy symref rather than a
+		// regular file containing `ref: refs/heads/...`, causing `git diff` to fail with
+		// "Not a git repository". Copy small regular metadata files (HEAD) instead of symlinking.
+		if entry.name == "HEAD" {
+			hf, openErr := root.Open(rel)
+			if openErr != nil {
+				cleanup()
+				return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open .git/HEAD: %v", openErr)}
+			}
+			headData, readErr := io.ReadAll(io.LimitReader(hf, 4096))
+			_ = hf.Close()
+			if readErr != nil {
+				cleanup()
+				return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("read .git/HEAD: %v", readErr)}
+			}
+			if writeErr := os.WriteFile(filepath.Join(safeGitDir, "HEAD"), headData, 0o600); writeErr != nil {
+				cleanup()
+				return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("write synthetic HEAD: %v", writeErr)}
+			}
+			continue
+		}
 		if err := os.Symlink(target, filepath.Join(safeGitDir, entry.name)); err != nil {
 			cleanup()
 			return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("link .git/%s: %v", entry.name, err)}

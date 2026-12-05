@@ -358,12 +358,10 @@ impl PtyChild {
                     _exit(126);
                 }
 
-                if is_root {
-                    if fchown(slave_fd, target_uid, target_gid) != 0 {
-                        let e = io::Error::last_os_error().raw_os_error().unwrap_or(1);
-                        write_child_err(err_write_raw, 7, e);
-                        _exit(126);
-                    }
+                if is_root && fchown(slave_fd, target_uid, target_gid) != 0 {
+                    let e = io::Error::last_os_error().raw_os_error().unwrap_or(1);
+                    write_child_err(err_write_raw, 7, e);
+                    _exit(126);
                 }
 
                 if dup2(slave_fd, 0) < 0 || dup2(slave_fd, 1) < 0 || dup2(slave_fd, 2) < 0 {
