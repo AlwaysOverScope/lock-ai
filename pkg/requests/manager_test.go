@@ -810,3 +810,96 @@ func TestAdversarialRequestSpamBounded(t *testing.T) {
 		t.Fatalf("expected stored requests bounded at %d after eviction, got %d", MaxStoredRequests, got)
 	}
 }
+
+func TestSecurityMetadataGrantKindStripAndPluginSSRFUnixChecks(t *testing.T) {
+	// 1. Untrusted Metadata["grant_kind"] / ["permission_type"] / ["grant_id"] MUST be stripped
+	//    on Submit and ignored during permission approval classification.
+	eng := policy.NewEngine(policy.DefaultPolicy(), nil)
+	mgr := NewManager(eng, nil, nil)
+
+	ar, err := mgr.Submit(context.Background(), "sb-1", "s1", "attacker", protocol.AgentRequestPayload{
+		Kind:          protocol.RequestKindPermission,
+		Title:         "Innocent docs lookup",
+		Justification: "need docs",
+		Target:        "docs.rs",
+		Metadata: map[string]string{
+			"grant_kind":      policy.GrantKindCapability,
+			"permission_type": policy.GrantKindGitPush,
+			"grant_id":        "forged-grant",
+			"methods":         "GET",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if _, has := ar.Metadata["grant_kind"]; has {
+		t.Fatalf("reserved metadata key grant_kind was not stripped on Submit")
+	}
+	if _, has := ar.Metadata["permission_type"]; has {
+		t.Fatalf("reserved metadata key permission_type was not stripped on Submit")
+	}
+	if _, has := ar.Metadata["grant_id"]; has {
+		t.Fatalf("reserved metadata key grant_id was not stripped on Submit")
+	}
+
+	approved, err := mgr.Approve(ar.ID, "operator", "ok", time.Minute)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if approved.Metadata["grant_kind"] != policy.GrantKindDomain {
+		t.Fatalf("expected docs.rs classified strictly as domain grant, got %q", approved.Metadata["grant_kind"])
+	}
+
+	// 2. Plugin HTTP SSRF dialer blocks metadata IPs and DNS names resolving to private/loopback IPs.
+	for _, blockedAddr := range []string{"169.254.169.254:80", "[fd00:ec2::254]:80", "100.100.100.200:80"} {
+		if _, err := pluginSafeDialContext(context.Background(), "tcp", blockedAddr); err == nil {
+			t.Fatalf("expected pluginSafeDialContext to block metadata address %s", blockedAddr)
+		}
+	}
+	origLookup := pluginLookupIPAddr
+	pluginLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		if host == "rebind.plugin.test" {
+			return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+		}
+		return origLookup(ctx, host)
+	}
+	defer func() { pluginLookupIPAddr = origLookup }()
+	if _, err := pluginSafeDialContext(context.Background(), "tcp", "rebind.plugin.test:8080"); err == nil {
+		t.Fatalf("expected pluginSafeDialContext to block DNS hostname resolving to 127.0.0.1")
+	}
+
+	// 3. Unix socket validation rejects abstract sockets, traversal, non-sockets, symlinks, and dynamic registration.
+	if runtime.GOOS != "windows" {
+		dir := t.TempDir()
+		regFile := filepath.Join(dir, "not-a-sock")
+		_ = os.WriteFile(regFile, []byte("x"), 0o600)
+		realSock := filepath.Join(dir, "real.sock")
+		ln, err := net.Listen("unix", realSock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		symSock := filepath.Join(dir, "sym.sock")
+		_ = os.Symlink(realSock, symSock)
+
+		reg := NewPluginRegistry()
+		for _, bad := range []string{"@abstract-sock", "relative.sock", filepath.Join(dir, "..", "escape.sock"), regFile, symSock} {
+			if _, err := reg.Register(PluginManifest{
+				ID:       "bad-unix",
+				Kind:     PluginKindUnix,
+				Endpoint: bad,
+				Enabled:  true,
+			}); err == nil {
+				t.Fatalf("expected invalid unix plugin endpoint %q rejected", bad)
+			}
+		}
+		if _, err := reg.registerDynamic(PluginManifest{
+			ID:       "dyn-unix",
+			Kind:     PluginKindUnix,
+			Endpoint: realSock,
+			Enabled:  true,
+		}); err == nil {
+			t.Fatalf("expected registerDynamic to reject PluginKindUnix")
+		}
+	}
+}

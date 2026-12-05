@@ -424,6 +424,7 @@ func TestGitCapabilitiesPolicy(t *testing.T) {
 	pol := policy.DefaultPolicy()
 	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "git.*")
 	pol.Capabilities.RequireApproval = nil
+	pol.Network.AllowDomains = []policy.DomainRule{{Domain: "127.0.0.1"}}
 	pol.Git.AllowPush = true
 	pol.Git.AllowFetch = false
 	pol.Git.DeniedBranches = []string{"main", "master"}

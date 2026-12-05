@@ -65,8 +65,10 @@ pub mod nr {
     /// __X32_SYSCALL_BIT: set on x32 ABI syscalls sharing AUDIT_ARCH_X86_64.
     pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
+    pub const SYS_IOCTL: u32 = 16;
     pub const SYS_SOCKET: u32 = 41;
     pub const SYS_SOCKETPAIR: u32 = 53;
+    pub const SYS_CLONE: u32 = 56;
     pub const SYS_PTRACE: u32 = 101;
     pub const SYS_SYSLOG: u32 = 103;
     pub const SYS_CAPSET: c_long = 126;
@@ -106,7 +108,9 @@ pub mod nr {
     pub const SYS_FSCONFIG: u32 = 431;
     pub const SYS_FSMOUNT: u32 = 432;
     pub const SYS_FSPICK: u32 = 433;
+    pub const SYS_PIDFD_OPEN: u32 = 434;
     pub const SYS_CLONE3: u32 = 435;
+    pub const SYS_PIDFD_GETFD: u32 = 438;
     pub const SYS_MOUNT_SETATTR: u32 = 442;
 
     pub const SYS_LANDLOCK_CREATE_RULESET: c_long = 444;
@@ -121,6 +125,7 @@ pub mod nr {
     /// AUDIT_ARCH_AARCH64 = EM_AARCH64 (183) | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE
     pub const AUDIT_ARCH: u32 = 0xC000_00B7;
 
+    pub const SYS_IOCTL: u32 = 29;
     pub const SYS_UMOUNT2: u32 = 39;
     pub const SYS_MOUNT: u32 = 40;
     pub const SYS_PIVOT_ROOT: u32 = 41;
@@ -141,6 +146,7 @@ pub mod nr {
     pub const SYS_ADD_KEY: u32 = 217;
     pub const SYS_REQUEST_KEY: u32 = 218;
     pub const SYS_KEYCTL: u32 = 219;
+    pub const SYS_CLONE: u32 = 220;
     pub const SYS_SWAPON: u32 = 224;
     pub const SYS_SWAPOFF: u32 = 225;
     pub const SYS_PERF_EVENT_OPEN: u32 = 241;
@@ -162,7 +168,9 @@ pub mod nr {
     pub const SYS_FSCONFIG: u32 = 431;
     pub const SYS_FSMOUNT: u32 = 432;
     pub const SYS_FSPICK: u32 = 433;
+    pub const SYS_PIDFD_OPEN: u32 = 434;
     pub const SYS_CLONE3: u32 = 435;
+    pub const SYS_PIDFD_GETFD: u32 = 438;
     pub const SYS_MOUNT_SETATTR: u32 = 442;
 
     pub const SYS_LANDLOCK_CREATE_RULESET: c_long = 444;

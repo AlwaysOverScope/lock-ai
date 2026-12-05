@@ -571,6 +571,32 @@ func (o *Orchestrator) CreateSandbox(ctx context.Context, req CreateSandboxReque
 		return nil, fmt.Errorf("%w: %s", policy.ErrCriticalPolicyBlocked, proof.Summary)
 	}
 
+	// Validate & canonicalize SeedDir and all ReadOnlyMounts sources against
+	// policy deny_paths and sensitive host paths before touching disk or launching runtime.
+	validatedSeedDir := strings.TrimSpace(req.SeedDir)
+	if validatedSeedDir != "" {
+		canonSeed, seedErr := validateHostMountSource("seed_dir", validatedSeedDir, pol.Filesystem.DenyPaths)
+		if seedErr != nil {
+			return nil, seedErr
+		}
+		validatedSeedDir = canonSeed
+	}
+	var validatedMounts []runtime.Mount
+	if len(req.ReadOnlyMounts) > 0 {
+		validatedMounts = make([]runtime.Mount, len(req.ReadOnlyMounts))
+		for i, m := range req.ReadOnlyMounts {
+			validatedMounts[i] = m
+			if strings.TrimSpace(m.Source) == "" {
+				continue
+			}
+			canonSrc, mErr := validateHostMountSource("read_only_mounts.source", m.Source, pol.Filesystem.DenyPaths)
+			if mErr != nil {
+				return nil, mErr
+			}
+			validatedMounts[i].Source = canonSrc
+		}
+	}
+
 	sbID := o.allocateSandboxID(req.Name)
 	sbName := strings.TrimSpace(req.Name)
 	if sbName == "" {
@@ -725,13 +751,13 @@ func (o *Orchestrator) CreateSandbox(ctx context.Context, req CreateSandboxReque
 		ID:             sbID,
 		Name:           sbName,
 		Driver:         drv.Kind(),
-		SeedDir:        strings.TrimSpace(req.SeedDir),
+		SeedDir:        validatedSeedDir,
 		StateDir:       o.cfg.StateDir,
 		BrokerSocket:   brokerSock,
 		ProxySocket:    proxySock,
 		LockctlBinary:  o.cfg.LockctlBinary,
 		ShimBinary:     o.cfg.ShimBinary,
-		ReadOnlyMounts: req.ReadOnlyMounts,
+		ReadOnlyMounts: validatedMounts,
 		ExtraEnv:       req.ExtraEnv,
 		CPUs:           cpus,
 		MemoryMB:       memMB,
@@ -1037,14 +1063,27 @@ func (o *Orchestrator) SpawnSession(ctx context.Context, sandboxID string, req S
 		})
 	}
 
+	polSnap := sb.Policy.Snapshot()
+	readOnlyWS := false
+	for _, key := range []string{name, role} {
+		if key == "" {
+			continue
+		}
+		if ov := polSnap.SessionOverrides[key]; ov != nil && ov.ReadOnlyWorkspace {
+			readOnlyWS = true
+			break
+		}
+	}
+
 	cmdSpec := runtime.CommandSpec{
-		Args:         cmdArgs,
-		WorkDir:      req.WorkDir,
-		Env:          req.Env,
-		SessionID:    name,
-		AgentName:    name,
-		Role:         role,
-		SessionToken: sessionToken,
+		Args:              cmdArgs,
+		WorkDir:           req.WorkDir,
+		Env:               req.Env,
+		SessionID:         name,
+		AgentName:         name,
+		Role:              role,
+		SessionToken:      sessionToken,
+		ReadOnlyWorkspace: readOnlyWS,
 	}
 
 	var sess *session.Session
@@ -1098,7 +1137,7 @@ func (o *Orchestrator) SpawnSession(ctx context.Context, sandboxID string, req S
 	}
 
 	// Enforce per-session wall-clock timeout from policy resources if configured.
-	if timeoutSec := sb.Policy.Snapshot().Resources.SessionTimeoutSec; timeoutSec > 0 {
+	if timeoutSec := polSnap.Resources.SessionTimeoutSec; timeoutSec > 0 {
 		timeout := time.Duration(timeoutSec) * time.Second
 		go func(sbID, sessID, sessName string, s *session.Session, parentCtx context.Context, d time.Duration) {
 			timer := time.NewTimer(d)
@@ -1460,6 +1499,111 @@ func randomShortHex(nBytes int) string {
 		return fmt.Sprintf("%x", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(b)
+}
+
+var alwaysSensitiveHostPaths = []string{
+	"/",
+	"/etc",
+	"/proc",
+	"/sys",
+	"/dev",
+	"~/.ssh",
+	"~/.aws",
+	"~/.gnupg",
+	"~/.kube",
+	"/var/run/docker.sock",
+	"/run/docker.sock",
+}
+
+func expandHomePath(p, homeDir string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "~" && homeDir != "" {
+		return homeDir
+	}
+	if strings.HasPrefix(trimmed, "~/") && homeDir != "" {
+		return filepath.Join(homeDir, trimmed[2:])
+	}
+	return trimmed
+}
+
+// canonicalizePathBestEffort resolves symlinks for p (or its deepest existing ancestor
+// if p itself does not yet exist) so symlink-masked paths to sensitive directories are caught.
+func canonicalizePathBestEffort(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved), nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	// Walk up until we find an existing ancestor, resolve its symlinks, then rejoin the suffix.
+	cur := abs
+	var suffix []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs), nil
+		}
+		suffix = append([]string{filepath.Base(cur)}, suffix...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, suffix...)
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+	}
+}
+
+func validateHostMountSource(label, rawPath string, policyDenyPaths []string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s cannot be empty", label)
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", fmt.Errorf("%s contains NUL byte", label)
+	}
+	homeDir, _ := os.UserHomeDir()
+	expanded := expandHomePath(trimmed, homeDir)
+	canon, err := canonicalizePathBestEffort(expanded)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s %q: %w", label, rawPath, err)
+	}
+
+	denyList := make([]string, 0, len(alwaysSensitiveHostPaths)+len(policyDenyPaths))
+	denyList = append(denyList, alwaysSensitiveHostPaths...)
+	denyList = append(denyList, policyDenyPaths...)
+
+	sep := string(os.PathSeparator)
+	for _, rawDeny := range denyList {
+		rawDeny = strings.TrimSpace(rawDeny)
+		if rawDeny == "" {
+			continue
+		}
+		expDeny := expandHomePath(rawDeny, homeDir)
+		if !filepath.IsAbs(expDeny) {
+			continue
+		}
+		cleanDeny := filepath.Clean(expDeny)
+		candidates := []string{cleanDeny}
+		if resolvedDeny, rErr := canonicalizePathBestEffort(cleanDeny); rErr == nil && resolvedDeny != cleanDeny {
+			candidates = append(candidates, resolvedDeny)
+		}
+		for _, d := range candidates {
+			if d == "/" {
+				if canon == "/" {
+					return "", fmt.Errorf("%s %q targets denied sensitive host path %q", label, rawPath, rawDeny)
+				}
+				continue
+			}
+			// Reject if target is equal to or inside a sensitive path, OR is an ancestor
+			// directory that would expose the sensitive path (e.g. mounting $HOME exposes ~/.ssh).
+			if canon == d || strings.HasPrefix(canon, d+sep) || strings.HasPrefix(d, canon+sep) {
+				return "", fmt.Errorf("%s %q matches denied sensitive host path %q", label, rawPath, rawDeny)
+			}
+		}
+	}
+	return canon, nil
 }
 
 func isZeroPolicy(p policy.Policy) bool {

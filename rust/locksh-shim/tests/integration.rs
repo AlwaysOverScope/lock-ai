@@ -520,6 +520,48 @@ fn test_rlimit_max_nofile_enforced_and_clamped() {
 }
 
 #[test]
+fn test_seccomp_blocks_pidfd_tiocsti_clone_newuser_and_vsock_by_default() {
+    let clone_nr: u32 = if cfg!(target_arch = "x86_64") { 56 } else { 220 };
+    let ioctl_nr: u32 = if cfg!(target_arch = "x86_64") { 16 } else { 29 };
+    let script = format!(
+        "import ctypes, errno, socket\n\
+         libc = ctypes.CDLL('libc.so.6', use_errno=True)\n\
+         # 1. AF_VSOCK (40) must fail with EPERM under --deny-net without --allow-vsock\n\
+         rc = libc.socket(40, 1, 0); err = ctypes.get_errno()\n\
+         assert rc == -1 and err == errno.EPERM, f'AF_VSOCK rc={{rc}}, err={{err}}'\n\
+         # 2. pidfd_open (434) and pidfd_getfd (438) must fail with EPERM\n\
+         rc = libc.syscall(434, 1, 0); err = ctypes.get_errno()\n\
+         assert rc == -1 and err == errno.EPERM, f'pidfd_open rc={{rc}}, err={{err}}'\n\
+         rc = libc.syscall(438, 0, 0, 0); err = ctypes.get_errno()\n\
+         assert rc == -1 and err == errno.EPERM, f'pidfd_getfd rc={{rc}}, err={{err}}'\n\
+         # 3. clone(CLONE_NEWUSER) must fail with EPERM\n\
+         rc = libc.syscall({clone_nr}, 0x10000000, 0, 0, 0, 0); err = ctypes.get_errno()\n\
+         assert rc == -1 and err == errno.EPERM, f'clone(CLONE_NEWUSER) rc={{rc}}, err={{err}}'\n\
+         # 4. ioctl(TIOCSTI=0x5412) and ioctl(TIOCLINUX=0x541C) must fail with EPERM\n\
+         rc = libc.syscall({ioctl_nr}, 0, 0x5412, 0); err = ctypes.get_errno()\n\
+         assert rc == -1 and err == errno.EPERM, f'ioctl(TIOCSTI) rc={{rc}}, err={{err}}'\n\
+         rc = libc.syscall({ioctl_nr}, 0, 0x541C, 0); err = ctypes.get_errno()\n\
+         assert rc == -1 and err == errno.EPERM, f'ioctl(TIOCLINUX) rc={{rc}}, err={{err}}'\n\
+         print('hardened_seccomp_ok')\n",
+        clone_nr = clone_nr,
+        ioctl_nr = ioctl_nr,
+    );
+    let out = Command::new(shim_bin())
+        .args(["--seccomp", "--deny-net", "--", "python3", "-c", &script])
+        .output()
+        .expect("failed to run hardened seccomp live test");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "hardened_seccomp_ok"
+    );
+}
+
+#[test]
 fn test_cli_missing_command_exits_with_code_2() {
     let out = Command::new(shim_bin())
         .args(["--seccomp"])

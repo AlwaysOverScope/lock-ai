@@ -13,6 +13,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -126,21 +128,31 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		}
 
 		// 2. CSRF / Cross-site defense.
-		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		secFetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+		if secFetchSite == "cross-site" {
 			writeError(w, http.StatusForbidden, "cross-site request blocked")
 			return
 		}
 		if isMutatingMethod(r.Method) {
-			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			// On mutating requests, allow only same-origin, none, or absent Sec-Fetch-Site
+			// (blocks cross-site AND same-site subdomain/cross-port attacks).
+			if secFetchSite != "" && secFetchSite != "same-origin" && secFetchSite != "none" {
+				writeError(w, http.StatusForbidden, fmt.Sprintf("mutating request with Sec-Fetch-Site %q blocked", secFetchSite))
+				return
+			}
+			origin := strings.TrimSpace(r.Header.Get("Origin"))
+			if origin != "" {
 				originURL, err := url.Parse(origin)
-				if err != nil || originURL.Hostname() == "" || !s.isAllowedHost(originURL.Hostname()) {
+				if err != nil || originURL.Hostname() == "" || !s.isAllowedHost(originURL.Hostname()) || !originMatchesRequestHost(originURL, r) {
 					writeError(w, http.StatusForbidden, "cross-origin mutating request blocked")
 					return
 				}
 			}
 			if strings.HasPrefix(r.URL.Path, "/api/") {
+				mediaType := ""
 				if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
-					mediaType, _, err := mime.ParseMediaType(ct)
+					var err error
+					mediaType, _, err = mime.ParseMediaType(ct)
 					if err != nil {
 						mediaType = strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
 					} else {
@@ -149,6 +161,17 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 					switch mediaType {
 					case "text/plain", "application/x-www-form-urlencoded", "multipart/form-data":
 						writeError(w, http.StatusUnsupportedMediaType, fmt.Sprintf("unsupported Content-Type %q for API mutation", mediaType))
+						return
+					}
+				}
+				// Browser-initiated mutating API requests must carry a CORS-preflighted signal:
+				// Content-Type: application/json, X-LockAI-CSRF: 1, or Authorization: Bearer ...
+				if origin != "" || strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")) != "" {
+					hasJSON := mediaType == "application/json"
+					hasCSRFHeader := strings.TrimSpace(r.Header.Get("X-LockAI-CSRF")) == "1"
+					hasBearer := hasBearerHeaderPresent(r)
+					if !hasJSON && !hasCSRFHeader && !hasBearer {
+						writeError(w, http.StatusForbidden, "browser mutating API request requires application/json, X-LockAI-CSRF: 1, or Authorization: Bearer")
 						return
 					}
 				}
@@ -199,6 +222,40 @@ func extractHostname(hostport string) string {
 		return strings.ToLower(strings.Trim(h, "[]"))
 	}
 	return strings.ToLower(strings.Trim(trimmed, "[]"))
+}
+
+func normalizeHostPortWithDefault(hostport, scheme string) (string, string) {
+	defaultPort := "80"
+	if strings.EqualFold(scheme, "https") {
+		defaultPort = "443"
+	}
+	trimmed := strings.TrimSpace(hostport)
+	if h, p, err := net.SplitHostPort(trimmed); err == nil {
+		if p == "" {
+			p = defaultPort
+		}
+		return strings.ToLower(strings.Trim(h, "[]")), p
+	}
+	return strings.ToLower(strings.Trim(trimmed, "[]")), defaultPort
+}
+
+func originMatchesRequestHost(originURL *url.URL, r *http.Request) bool {
+	if originURL == nil || r == nil {
+		return false
+	}
+	reqScheme := "http"
+	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		reqScheme = "https"
+	}
+	oh, op := normalizeHostPortWithDefault(originURL.Host, originURL.Scheme)
+	rh, rp := normalizeHostPortWithDefault(r.Host, reqScheme)
+	return oh != "" && oh == rh && op == rp
+}
+
+func hasBearerHeaderPresent(r *http.Request) bool {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	const prefix = "bearer "
+	return len(auth) > len(prefix) && strings.EqualFold(auth[:len(prefix)], prefix) && strings.TrimSpace(auth[len(prefix):]) != ""
 }
 
 func isMutatingMethod(method string) bool {
@@ -1099,6 +1156,20 @@ func (s *Server) handleRegisterPlugin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Exec plugins cannot be registered over HTTP (prevents RCE via control API);
+	// they must be placed in the local operator --plugin-dir.
+	if m.Kind == requests.PluginKindExec {
+		writeError(w, http.StatusForbidden, "exec plugins cannot be registered over HTTP; configure them in operator --plugin-dir")
+		return
+	}
+	// Unix socket plugins registered over HTTP must reside strictly within StateDir or PluginDir.
+	if m.Kind == requests.PluginKindUnix {
+		if err := s.validateHTTPUnixPluginPath(m.Endpoint); err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+	}
+
 	reg, err := s.orch.RegisterPlugin(m)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1248,6 +1319,48 @@ func writeDecodeError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeError(w, http.StatusBadRequest, err.Error())
+}
+
+func (s *Server) validateHTTPUnixPluginPath(rawEndpoint string) error {
+	ep := strings.TrimSpace(rawEndpoint)
+	if ep == "" || strings.HasPrefix(ep, "@") || strings.ContainsRune(ep, 0) || !filepath.IsAbs(ep) {
+		return fmt.Errorf("unix plugin endpoint %q must be a clean absolute socket path", rawEndpoint)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(ep), "/") {
+		if seg == ".." {
+			return fmt.Errorf("unix plugin endpoint %q must not contain path traversal", rawEndpoint)
+		}
+	}
+	cleanEP := filepath.Clean(ep)
+	parentCanon, err := filepath.EvalSymlinks(filepath.Dir(cleanEP))
+	if err != nil {
+		return fmt.Errorf("unix plugin socket parent directory invalid: %v", err)
+	}
+	resolvedEP := filepath.Join(parentCanon, filepath.Base(cleanEP))
+
+	cfg := s.orch.Config()
+	allowedDirs := []string{cfg.StateDir}
+	if strings.TrimSpace(cfg.PluginDir) != "" {
+		allowedDirs = append(allowedDirs, cfg.PluginDir)
+	}
+	sep := string(os.PathSeparator)
+	for _, dir := range allowedDirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			continue
+		}
+		if canonDir, err := filepath.EvalSymlinks(absDir); err == nil {
+			absDir = canonDir
+		}
+		absDir = filepath.Clean(absDir)
+		if strings.HasPrefix(resolvedEP, absDir+sep) {
+			return nil
+		}
+	}
+	return fmt.Errorf("unix plugin socket %q must reside within daemon state_dir or plugin_dir", rawEndpoint)
 }
 
 func redactPluginManifest(m *requests.PluginManifest) *requests.PluginManifest {

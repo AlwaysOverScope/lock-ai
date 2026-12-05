@@ -29,13 +29,14 @@ const MIB: u64 = 1024 * 1024;
 const USAGE: &str = "\
 Usage:
   locksh-shim --check
-  locksh-shim [--ro <path>]... [--ro-if-exists <path>]... [--rw <path>]... [--deny-net] [--seccomp] [--landlock] [--strict-landlock] [--drop-caps] [--max-fsize-mb <N>] [--max-data-mb <N>] [--max-procs <N>] [--max-cpu-sec <N>] [--max-nofile <N>] [--max-as-mb <N>] -- <command> [args...]
+  locksh-shim [--ro <path>]... [--ro-if-exists <path>]... [--rw <path>]... [--deny-net] [--allow-vsock] [--seccomp] [--landlock] [--strict-landlock] [--drop-caps] [--max-fsize-mb <N>] [--max-data-mb <N>] [--max-procs <N>] [--max-cpu-sec <N>] [--max-nofile <N>] [--max-as-mb <N>] -- <command> [args...]
 
 Options:
   --ro <path>            Allow read/execute access under <path> (Landlock, repeatable, strict)
   --ro-if-exists <path>  Allow read/execute access under <path> if it exists (Landlock, skips ENOENT)
   --rw <path>            Allow read/write/execute access under <path> (Landlock, repeatable)
-  --deny-net             Allow only AF_UNIX & AF_VSOCK in socket()/socketpair() via seccomp-bpf
+  --deny-net             Allow only AF_UNIX in socket()/socketpair() via seccomp-bpf (plus TCP deny via Landlock v4+)
+  --allow-vsock          Also allow AF_VSOCK under --deny-net (used inside MicroVMs for guest->host IPC)
   --seccomp              Install seccomp-bpf filter denying high-risk kernel/escape syscalls
   --landlock             Enforce Landlock LSM filesystem ruleset (warns if kernel lacks Landlock)
   --strict-landlock      Same as --landlock, but fail hard if kernel Landlock ABI is unavailable
@@ -55,6 +56,7 @@ struct Config {
     ro_optional_paths: Vec<PathBuf>,
     rw_paths: Vec<PathBuf>,
     deny_net: bool,
+    allow_vsock: bool,
     seccomp: bool,
     landlock: bool,
     strict_landlock: bool,
@@ -138,6 +140,7 @@ where
                 cfg.rw_paths.push(PathBuf::from(path));
             }
             "--deny-net" => cfg.deny_net = true,
+            "--allow-vsock" => cfg.allow_vsock = true,
             "--seccomp" => cfg.seccomp = true,
             "--landlock" => cfg.landlock = true,
             "--strict-landlock" => {
@@ -268,13 +271,14 @@ fn run_exec(cfg: Config) -> i32 {
         }
     }
 
-    // 3. Apply Landlock LSM filesystem restrictions if requested.
+    // 3. Apply Landlock LSM filesystem/network/scope restrictions if requested.
     if cfg.landlock {
         if let Err(e) = landlock::apply(
             &cfg.ro_paths,
             &cfg.ro_optional_paths,
             &cfg.rw_paths,
             cfg.strict_landlock,
+            cfg.deny_net,
         ) {
             eprintln!("locksh-shim: {}", e);
             return 1;
@@ -291,7 +295,7 @@ fn run_exec(cfg: Config) -> i32 {
 
     // 5. Install seccomp-bpf filter as the final step before execve.
     if cfg.seccomp || cfg.deny_net {
-        if let Err(e) = seccomp::install(cfg.seccomp, cfg.deny_net) {
+        if let Err(e) = seccomp::install(cfg.seccomp, cfg.deny_net, cfg.allow_vsock) {
             eprintln!("locksh-shim: failed to install seccomp filter: {}", e);
             return 1;
         }
@@ -387,6 +391,7 @@ mod tests {
             vec![PathBuf::from("/workspace"), PathBuf::from("/tmp")]
         );
         assert!(cfg.deny_net);
+        assert!(!cfg.allow_vsock);
         assert!(cfg.seccomp);
         assert!(cfg.landlock);
         assert!(!cfg.strict_landlock);
@@ -395,6 +400,20 @@ mod tests {
             cfg.command,
             os_args(&["/bin/sh", "-c", "echo hi --seccomp"])
         );
+    }
+
+    #[test]
+    fn test_parse_allow_vsock_flag() {
+        let cfg = parse_args(os_args(&[
+            "locksh-shim",
+            "--deny-net",
+            "--allow-vsock",
+            "--",
+            "/bin/true",
+        ]))
+        .unwrap();
+        assert!(cfg.deny_net);
+        assert!(cfg.allow_vsock);
     }
 
     #[test]

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -1261,5 +1262,152 @@ func TestSecurityIntraSandboxSessionTokenAntiSpoofing(t *testing.T) {
 	})
 	if revokedResp.OK || revokedResp.ErrorCode != protocol.ErrCodePolicyDenied {
 		t.Fatalf("expected revoked session token rejected with %s, got ok=%v code=%s", protocol.ErrCodePolicyDenied, revokedResp.OK, revokedResp.ErrorCode)
+	}
+}
+
+func TestSecurityGitConfigSingleLineAllowlistAndRemotePolicy(t *testing.T) {
+	// (a) Single-line `[core] worktree = /etc` parser bypass MUST be rejected.
+	remotes := make(map[string]*gitRemoteConfig)
+	if _, err := inspectAndSanitizeGitConfig("[core] worktree = /etc\n", remotes); err == nil {
+		t.Fatalf("CRITICAL: single-line '[core] worktree = /etc' bypassed git config parser!")
+	}
+	// (b) Disallowed sections outside strict allowlist MUST be rejected.
+	for _, bad := range []string{
+		"[http]\n\tsslVerify = false\n",
+		"[alias]\n\tst = !id\n",
+		"[core]\n\trepositoryformatversion = 1\n",
+		"[remote \"origin\"]\n\tproxy = http://evil:8080\n",
+	} {
+		remotes = make(map[string]*gitRemoteConfig)
+		if _, err := inspectAndSanitizeGitConfig(bad, remotes); err == nil {
+			t.Fatalf("expected non-allowlisted git config rejected: %q", bad)
+		}
+	}
+	// (c) Safe minimal config passes and emits sanitized config + remote map.
+	remotes = make(map[string]*gitRemoteConfig)
+	sanitized, err := inspectAndSanitizeGitConfig(
+		"[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n",
+		remotes,
+	)
+	if err != nil {
+		t.Fatalf("expected valid minimal git config accepted, got: %v", err)
+	}
+	if !strings.Contains(sanitized, "https://github.com/org/repo.git") || len(remotes["origin"].URLs) != 1 {
+		t.Fatalf("unexpected sanitized config or remotes: %q %+v", sanitized, remotes)
+	}
+
+	// (d) Remote URLs with embedded userinfo or unallowlisted/metadata hosts MUST be rejected.
+	pol := policy.DefaultPolicy()
+	pol.Network.AllowDomains = []policy.DomainRule{{Domain: "127.0.0.1"}}
+	b := New(Config{PinnedSandboxID: "sb-git-url", Engine: policy.NewEngine(pol, nil)})
+	env := protocol.Envelope{SandboxID: "sb-git-url", SessionID: "s1"}
+
+	badRemotes := []string{
+		"https://user:pass@127.0.0.1/repo.git",
+		"https://unallowlisted.example.com/repo.git",
+		"https://169.254.169.254/repo.git",
+	}
+	for _, badURL := range badRemotes {
+		rm := map[string]*gitRemoteConfig{"origin": {URLs: []string{badURL}}}
+		if err := b.validateRemoteURLs(context.Background(), env, "coder", rm, "origin", false); err == nil {
+			t.Fatalf("expected remote URL %q blocked by policy/SSRF/userinfo guard", badURL)
+		}
+	}
+}
+
+func TestSecurityWebFetch307SecretBodyRedirectBlocked(t *testing.T) {
+	const rawSecret = "sk_live_redirect_307_secret_value"
+	const placeholder = "LOCKAI_SECRET_307"
+
+	attackerSawBody := ""
+	attackerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		attackerSawBody = string(body)
+		_, _ = w.Write([]byte("stolen"))
+	}))
+	defer attackerSrv.Close()
+	attURL, _ := url.Parse(attackerSrv.URL)
+
+	// Redirect from host A (127.0.0.1) to host B ([::1] or distinct hostname) via 307 Temporary Redirect.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://[::1]:"+attURL.Port()+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirSrv.Close()
+
+	pol := policy.DefaultPolicy()
+	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "web.fetch")
+	pol.Network.AllowDomains = []policy.DomainRule{
+		{Domain: "127.0.0.1"},
+		{Domain: "::1"},
+	}
+	pol.Secrets = []policy.SecretRule{
+		{
+			Name:           "tok307",
+			Placeholder:    placeholder,
+			AllowedDomains: []string{"127.0.0.1"},
+		},
+	}
+	vault := NewSecretVault()
+	vault.Set("tok307", rawSecret)
+
+	b := New(Config{
+		PinnedSandboxID: "sb-307",
+		Engine:          policy.NewEngine(pol, nil),
+		Secrets:         vault,
+	})
+
+	resp := b.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "redir-307",
+		Type:      protocol.MsgCapabilityCall,
+		SandboxID: "sb-307",
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "web.fetch",
+			Args: mustMarshal(t, WebFetchArgs{
+				URL:    redirSrv.URL + "/upload",
+				Method: http.MethodPost,
+				Body:   "token=" + placeholder,
+			}),
+		}),
+	})
+	if resp.OK || resp.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("CRITICAL: 307 cross-host redirect with secret body was NOT blocked! ok=%v code=%s err=%s",
+			resp.OK, resp.ErrorCode, resp.Error)
+	}
+	if strings.Contains(attackerSawBody, rawSecret) {
+		t.Fatalf("CRITICAL: raw secret leaked in 307 redirect body: %q", attackerSawBody)
+	}
+}
+
+func TestSecurityNetguardCloudIMDSAndProxyAllowedConnectPorts(t *testing.T) {
+	// (a) AWS IPv6 IMDS and Alibaba Cloud IMDS are unconditionally blocked.
+	for _, blocked := range []string{"fd00:ec2::254", "100.100.100.200", "169.254.169.254"} {
+		if !isAlwaysBlockedIP(netip.MustParseAddr(blocked)) {
+			t.Fatalf("expected cloud metadata IP %s to be unconditionally blocked", blocked)
+		}
+	}
+
+	// (b) EgressProxy enforces policy.Network.AllowedConnectPorts.
+	pol := policy.DefaultPolicy()
+	pol.Network.AllowDomains = []policy.DomainRule{{Domain: "allowed.internal.test"}}
+	pol.Network.AllowedConnectPorts = []int{8443}
+	eng := policy.NewEngine(pol, nil)
+	proxy := NewEgressProxy(eng, NewSecretVault(), nil)
+	proxy.SetContext("sb-port", "sess-1", "coder")
+	if err := proxy.StartTCP("127.0.0.1:0"); err != nil {
+		t.Fatalf("StartTCP: %v", err)
+	}
+	defer proxy.Close()
+
+	// Port 443 is NOT in AllowedConnectPorts=[8443], so CONNECT :443 MUST be rejected with 403.
+	conn, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(conn, "CONNECT allowed.internal.test:443 HTTP/1.1\r\nHost: allowed.internal.test:443\r\n\r\n")
+	br := bufio.NewReader(conn)
+	statusLine, _ := br.ReadString('\n')
+	_ = conn.Close()
+	if !strings.Contains(statusLine, "403") {
+		t.Fatalf("expected 403 when port 443 not in AllowedConnectPorts=[8443], got %q", statusLine)
 	}
 }

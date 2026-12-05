@@ -288,9 +288,20 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Restrict CONNECT tunnels to port 443 by default; permit non-443 ports ONLY
-	// for explicitly allowlisted literal loopback (127.0.0.1 / ::1) test endpoints.
-	if portNum != 443 && host != "127.0.0.1" && host != "::1" {
+	// Restrict CONNECT tunnels to policy-allowed ports (defaulting to [443] when unset);
+	// permit non-listed ports ONLY for explicitly allowlisted literal loopback (127.0.0.1 / ::1) test endpoints.
+	allowedPorts := p.engine.Snapshot().Network.AllowedConnectPorts
+	if len(allowedPorts) == 0 {
+		allowedPorts = []int{443}
+	}
+	portAllowed := false
+	for _, ap := range allowedPorts {
+		if ap == portNum {
+			portAllowed = true
+			break
+		}
+	}
+	if !portAllowed && host != "127.0.0.1" && host != "::1" {
 		p.recordAudit(policy.AuditEvent{
 			SandboxID: sandboxID,
 			SessionID: sessionID,
@@ -298,7 +309,7 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			Action:    "proxy.connect",
 			Target:    target,
 			Decision:  policy.AuditDecisionDeny,
-			Reason:    fmt.Sprintf("CONNECT port %d is not allowed (only 443 permitted)", portNum),
+			Reason:    fmt.Sprintf("CONNECT port %d is not in allowed_connect_ports", portNum),
 		})
 		http.Error(w, fmt.Sprintf("blocked by lock-ai policy: CONNECT port %d is not allowed", portNum), http.StatusForbidden)
 		return

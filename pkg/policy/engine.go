@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +16,8 @@ import (
 // ErrCriticalPolicyBlocked is returned by UpdatePolicy when the Policy Prover
 // detects a critical risk finding and forceCritical is false.
 var ErrCriticalPolicyBlocked = errors.New("policy update blocked by prover: critical risk detected")
+
+var policyPrefixCGNAT = netip.MustParsePrefix("100.64.0.0/10")
 
 // Decision is the result of evaluating a security check against the active policy.
 type Decision struct {
@@ -510,6 +513,16 @@ func (e *Engine) evalDomainLocked(pol Policy, grants []TempGrant, now time.Time,
 	}
 
 	// 5. Direct internet escape hatch (false by default).
+	// Even with DirectInternet or DefaultAction=="allow", private/loopback/link-local
+	// literal IPs require either an explicit exact literal-IP rule above or AllowPrivateIPs=true.
+	if hostIP, isIP := parseLiteralIP(host); isIP && isPrivateOrLoopbackIPAddr(hostIP) && !pol.Network.AllowPrivateIPs {
+		return Decision{
+			Allowed:     false,
+			Reason:      fmt.Sprintf("private/loopback literal IP %q is blocked (network.allow_private_ips=false)", host),
+			MatchedRule: "network.allow_private_ips:false",
+		}
+	}
+
 	if pol.Network.DirectInternet {
 		return Decision{
 			Allowed:       true,
@@ -947,16 +960,25 @@ func (e *Engine) recordAudit(ev AuditEvent) {
 
 // MatchDomain reports whether host matches a domain rule pattern.
 // Supports exact match, "*" wildcard, and subdomain wildcards like "*.example.com".
+// Literal IP addresses NEVER match wildcard patterns ("*" or "*.foo"); they require
+// an exact literal IP match (comparing canonical unmapped IP addresses).
 func MatchDomain(pattern, host string) bool {
 	pat := normalizeDomainPattern(pattern)
 	h := normalizeHost(host)
 	if pat == "" || h == "" {
 		return false
 	}
+	hIP, hostIsIP := parseLiteralIP(h)
 	if pat == "*" {
+		if hostIsIP {
+			return false
+		}
 		return true
 	}
 	if strings.HasPrefix(pat, "*.") {
+		if hostIsIP {
+			return false
+		}
 		suffix := pat[2:]
 		if suffix == "" || strings.HasPrefix(suffix, ".") || strings.HasSuffix(suffix, ".") || strings.Contains(suffix, "..") {
 			return false
@@ -967,7 +989,38 @@ func MatchDomain(pattern, host string) bool {
 		prefix := strings.TrimSuffix(h, "."+suffix)
 		return prefix != "" && !strings.HasPrefix(prefix, ".") && !strings.HasSuffix(prefix, ".")
 	}
+	if hostIsIP {
+		if patIP, patIsIP := parseLiteralIP(pat); patIsIP {
+			return patIP == hIP
+		}
+	}
 	return h == pat
+}
+
+func parseLiteralIP(host string) (netip.Addr, bool) {
+	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
+	if trimmed == "" {
+		return netip.Addr{}, false
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func isPrivateOrLoopbackIPAddr(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return true
+	}
+	ip = ip.Unmap()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if ip.Is4() && policyPrefixCGNAT.Contains(ip) {
+		return true
+	}
+	return false
 }
 
 // MatchCapability reports whether capability matches a pattern.

@@ -549,12 +549,20 @@ impl<'a> JsonParser<'a> {
                     b
                 )));
             } else {
-                // Decode UTF-8 char from remaining slice.
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                // Copy contiguous unescaped span in O(N) time and validate UTF-8 once per span.
+                // Multi-byte UTF-8 bytes are all >= 0x80, so scanning until ASCII '"' / '\\' / <0x20
+                // always lands on a UTF-8 codepoint boundary.
+                let span_start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let cur = self.bytes[self.pos];
+                    if cur == b'"' || cur == b'\\' || cur < 0x20 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                let span = std::str::from_utf8(&self.bytes[span_start..self.pos])
                     .map_err(|_| ProtoError("invalid UTF-8 in JSON string".to_string()))?;
-                let ch = rest.chars().next().unwrap();
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                out.push_str(span);
             }
         }
         Err(ProtoError("unterminated JSON string".to_string()))
@@ -1126,5 +1134,24 @@ mod tests {
         let mut sink = Vec::new();
         let werr = write_frame(&mut sink, &huge).unwrap_err();
         assert_eq!(werr.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn test_parse_large_json_string_linear_time() {
+        // 512 KiB string containing ASCII, multi-byte UTF-8, and escapes must parse quickly in O(N).
+        let chunk = "hello-world-αβγ-🚀-\\n-";
+        let repeated = chunk.repeat(20_000);
+        let json = format!("\"{}\"", repeated);
+        let start = std::time::Instant::now();
+        let parsed = parse_json(&json).expect("large JSON string must parse");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "large JSON string parse took too long ({:?}), possible O(N^2) regression",
+            elapsed
+        );
+        let s = parsed.as_str().expect("expected string value");
+        assert!(s.starts_with("hello-world-αβγ-🚀-\n-"));
+        assert_eq!(s.matches("🚀").count(), 20_000);
     }
 }

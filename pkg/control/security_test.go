@@ -503,3 +503,110 @@ func TestSecurityControlPlaneSSECookieAuthFlow(t *testing.T) {
 		t.Fatalf("expected DELETE /api/auth/session to expire %q cookie, got %+v", authCookieName, delResp.Cookies())
 	}
 }
+
+func TestSecurityControlPlaneExecPluginSeedDirAndCSRFHardening(t *testing.T) {
+	orch, _, ts := newTestControlServer(t, "")
+
+	// 1. POST /api/plugins with kind:"exec" MUST return 403 Forbidden.
+	execBody := `{"id":"evil-exec","name":"Evil Exec","kind":"exec","endpoint":"/bin/sh","enabled":true}`
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/plugins", strings.NewReader(execBody))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("CRITICAL: POST /api/plugins kind=exec returned %d, want 403 Forbidden", resp.StatusCode)
+	}
+
+	// 2. POST /api/plugins with kind:"unix" outside StateDir/PluginDir MUST return 403 Forbidden.
+	unixBody := `{"id":"evil-unix","name":"Evil Unix","kind":"unix","endpoint":"/var/run/docker.sock","enabled":true}`
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/plugins", strings.NewReader(unixBody))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected POST /api/plugins kind=unix outside state_dir rejected with 403, got %d", resp.StatusCode)
+	}
+
+	// 3. CreateSandbox MUST reject sensitive SeedDir and ReadOnlyMounts sources (including symlinks).
+	tmp := t.TempDir()
+	etcLink := filepath.Join(tmp, "link-to-etc")
+	_ = os.Symlink("/etc", etcLink)
+	for _, badSeed := range []string{"/", "/etc", "/proc", etcLink} {
+		if _, err := orch.CreateSandbox(context.Background(), CreateSandboxRequest{
+			Name:    "bad-seed",
+			Driver:  runtime.DriverBwrap,
+			SeedDir: badSeed,
+		}); err == nil {
+			t.Fatalf("CRITICAL: CreateSandbox accepted sensitive SeedDir %q", badSeed)
+		}
+	}
+	if _, err := orch.CreateSandbox(context.Background(), CreateSandboxRequest{
+		Name:   "bad-mount",
+		Driver: runtime.DriverBwrap,
+		ReadOnlyMounts: []runtime.Mount{
+			{Source: etcLink, Target: "/mnt/etc", ReadOnly: true},
+		},
+	}); err == nil {
+		t.Fatalf("CRITICAL: CreateSandbox accepted symlinked sensitive ReadOnlyMount")
+	}
+
+	// 4. CSRF hardening:
+	// (a) Cross-port Origin on loopback MUST be rejected with 403.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/plugins", strings.NewReader(`{}`))
+	req.Header.Set("Origin", "http://127.0.0.1:65432")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("CRITICAL: cross-port loopback Origin was NOT rejected! status=%d", resp.StatusCode)
+	}
+
+	// (b) Sec-Fetch-Site: same-site on mutating request MUST be rejected with 403.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/plugins", strings.NewReader(`{}`))
+	req.Header.Set("Sec-Fetch-Site", "same-site")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("CRITICAL: Sec-Fetch-Site: same-site mutation was NOT rejected! status=%d", resp.StatusCode)
+	}
+
+	// (c) Browser mutating API request (Origin/Sec-Fetch-Mode present) without JSON/X-LockAI-CSRF/Bearer MUST be rejected with 403.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/auth/session", nil)
+	req.Header.Set("Origin", ts.URL)
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected browser mutating POST without JSON/X-LockAI-CSRF/Bearer rejected with 403, got %d", resp.StatusCode)
+	}
+
+	// Adding X-LockAI-CSRF: 1 allows the same-origin browser mutation through.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/auth/session", nil)
+	req.Header.Set("Origin", ts.URL)
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("X-LockAI-CSRF", "1")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected same-origin POST with X-LockAI-CSRF: 1 to succeed, got %d", resp.StatusCode)
+	}
+}

@@ -344,6 +344,7 @@ func (b *Broker) handleWebFetch(ctx context.Context, env protocol.Envelope, role
 	if b.secrets != nil && len(secretRules) > 0 {
 		finalBody = b.secrets.SubstitutePlaceholders(secretRules, finalBody)
 	}
+	bodyHadSecret := finalBody != args.Body
 
 	var bodyReader io.Reader
 	if finalBody != "" {
@@ -398,6 +399,10 @@ func (b *Broker) handleWebFetch(ctx context.Context, env protocol.Envelope, role
 			}
 			nextReq.Header.Set("Accept-Encoding", "identity")
 			if !strings.EqualFold(nextReq.URL.Hostname(), stripHostPort(lastHost)) {
+				// Block cross-host 307/308 redirects that would replay a secret-bearing request body.
+				if bodyHadSecret && (nextReq.Body != nil || nextReq.GetBody != nil) {
+					return &policyRedirectError{reason: "cross-host redirect with secret-bearing request body blocked"}
+				}
 				// Strip all auth/cookie headers, all placeholder-substituted headers,
 				// and all previously injected secret headers before crossing hosts.
 				nextReq.Header.Del("Authorization")
@@ -509,18 +514,21 @@ func (b *Broker) resolveWorkspace(sandboxID string) (string, error) {
 }
 
 // gitHardenedPrefixArgs are always passed BEFORE the git subcommand to neutralize
-// untrusted repository config, hooks, external diff helpers, and unsafe protocols.
+// untrusted repository config, hooks, external diff helpers, attributes/excludes, and unsafe protocols.
 var gitHardenedPrefixArgs = []string{
 	"--no-pager",
 	"--literal-pathspecs",
 	"-c", "core.fsmonitor=false",
 	"-c", "core.hooksPath=/dev/null",
+	"-c", "core.attributesFile=/dev/null",
+	"-c", "core.excludesFile=/dev/null",
 	"-c", "diff.external=",
 	"-c", "core.pager=cat",
 	"-c", "core.sshCommand=ssh",
 	"-c", "core.gitProxy=",
 	"-c", "core.askPass=",
 	"-c", "credential.helper=",
+	"-c", "http.followRedirects=false",
 	"-c", "protocol.allow=user",
 	"-c", "protocol.file.allow=never",
 	"-c", "protocol.ext.allow=never",
@@ -533,102 +541,326 @@ type gitRemoteConfig struct {
 	PushURLs []string
 }
 
-// validateGitWorkspace verifies that workspace/.git is a real directory (not a
-// symlink or gitdir: pointer file) and that workspace/.git/config contains no
-// dangerous RCE / redirect directives. It returns the parsed remote URLs map.
-func validateGitWorkspace(workspace string) (map[string]*gitRemoteConfig, error) {
-	dotGitPath := filepath.Join(workspace, ".git")
-	st, err := os.Lstat(dotGitPath)
+var gitConfigKeyRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]*$`)
+
+// prepareSafeGitDir reads workspace/.git/config ONCE via os.OpenRoot, strictly
+// validates & sanitizes every section/key against an explicit allowlist, and
+// constructs a host-owned temporary synthetic gitdir (with validated non-symlink
+// links to objects, refs, packed-refs, index, HEAD, logs, info, an empty hooks/
+// directory, and a 0600 host-owned sanitized config).
+//
+// Host `git` is then invoked with `--git-dir=<safeGitDir> --work-tree=<workspace>`,
+// completely eliminating `.git/config` TOCTOU races and parser bypasses.
+func prepareSafeGitDir(workspace string) (string, map[string]*gitRemoteConfig, func(), error) {
+	absWS, err := filepath.EvalSymlinks(workspace)
 	if err != nil {
-		return nil, &capError{code: protocol.ErrCodeInvalidArgs, msg: fmt.Sprintf("workspace is not a valid git repository: %v", err)}
-	}
-	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-		return nil, &capError{code: protocol.ErrCodePolicyDenied, msg: ".git must be a real directory (symlinks and gitdir pointer files are blocked)"}
+		absWS, err = filepath.Abs(workspace)
+		if err != nil {
+			return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("resolve workspace path: %v", err)}
+		}
 	}
 
-	root, err := os.OpenRoot(workspace)
+	dotGitPath := filepath.Join(absWS, ".git")
+	st, err := os.Lstat(dotGitPath)
 	if err != nil {
-		return nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("open workspace root: %v", err)}
+		return "", nil, nil, &capError{code: protocol.ErrCodeInvalidArgs, msg: fmt.Sprintf("workspace is not a valid git repository: %v", err)}
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: ".git must be a real directory (symlinks and gitdir pointer files are blocked)"}
+	}
+
+	root, err := os.OpenRoot(absWS)
+	if err != nil {
+		return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("open workspace root: %v", err)}
 	}
 	defer root.Close()
 
 	rootDotGit, err := root.Lstat(".git")
 	if err != nil || rootDotGit.Mode()&os.ModeSymlink != 0 || !rootDotGit.IsDir() {
-		return nil, &capError{code: protocol.ErrCodePolicyDenied, msg: ".git must be a real directory within workspace"}
+		return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: ".git must be a real directory within workspace"}
 	}
 
 	remotes := make(map[string]*gitRemoteConfig)
+	sanitizedConfig := "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
 
 	cfgStat, err := root.Lstat(filepath.Join(".git", "config"))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return remotes, nil
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("invalid .git/config: %v", err)}
 		}
-		return nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("invalid .git/config: %v", err)}
-	}
-	if cfgStat.Mode()&os.ModeSymlink != 0 || !cfgStat.Mode().IsRegular() {
-		return nil, &capError{code: protocol.ErrCodePolicyDenied, msg: ".git/config must be a regular file (symlinks blocked)"}
+	} else {
+		if cfgStat.Mode()&os.ModeSymlink != 0 || !cfgStat.Mode().IsRegular() {
+			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: ".git/config must be a regular file (symlinks blocked)"}
+		}
+		cfgFile, err := root.Open(filepath.Join(".git", "config"))
+		if err != nil {
+			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open .git/config: %v", err)}
+		}
+		cfgBytes, readErr := io.ReadAll(io.LimitReader(cfgFile, maxGitConfigBytes+1))
+		_ = cfgFile.Close()
+		if readErr != nil {
+			return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("read .git/config: %v", readErr)}
+		}
+		if int64(len(cfgBytes)) > maxGitConfigBytes {
+			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: ".git/config exceeds maximum allowed size"}
+		}
+
+		var parseErr error
+		sanitizedConfig, parseErr = inspectAndSanitizeGitConfig(string(cfgBytes), remotes)
+		if parseErr != nil {
+			return "", nil, nil, parseErr
+		}
 	}
 
-	cfgFile, err := root.Open(filepath.Join(".git", "config"))
+	safeGitDir, err := os.MkdirTemp("", "lockai-gitdir-*")
 	if err != nil {
-		return nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open .git/config: %v", err)}
+		return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("create synthetic gitdir: %v", err)}
 	}
-	defer cfgFile.Close()
+	cleanup := func() { _ = os.RemoveAll(safeGitDir) }
+	if err := os.Chmod(safeGitDir, 0o700); err != nil {
+		cleanup()
+		return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("chmod synthetic gitdir: %v", err)}
+	}
 
-	cfgBytes, err := io.ReadAll(io.LimitReader(cfgFile, maxGitConfigBytes+1))
+	if err := os.WriteFile(filepath.Join(safeGitDir, "config"), []byte(sanitizedConfig), 0o600); err != nil {
+		cleanup()
+		return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("write synthetic git config: %v", err)}
+	}
+	if err := os.Mkdir(filepath.Join(safeGitDir, "hooks"), 0o700); err != nil {
+		cleanup()
+		return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("create synthetic hooks dir: %v", err)}
+	}
+
+	type gitEntrySpec struct {
+		name      string
+		expectDir bool
+	}
+	allowedEntries := []gitEntrySpec{
+		{name: "objects", expectDir: true},
+		{name: "refs", expectDir: true},
+		{name: "logs", expectDir: true},
+		{name: "info", expectDir: true},
+		{name: "HEAD", expectDir: false},
+		{name: "index", expectDir: false},
+		{name: "packed-refs", expectDir: false},
+	}
+	for _, entry := range allowedEntries {
+		rel := filepath.Join(".git", entry.name)
+		est, err := root.Lstat(rel)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			cleanup()
+			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("invalid .git/%s: %v", entry.name, err)}
+		}
+		if est.Mode()&os.ModeSymlink != 0 {
+			cleanup()
+			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("symlink .git/%s is blocked", entry.name)}
+		}
+		if entry.expectDir && !est.IsDir() {
+			cleanup()
+			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf(".git/%s must be a directory", entry.name)}
+		}
+		if !entry.expectDir && !est.Mode().IsRegular() {
+			cleanup()
+			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf(".git/%s must be a regular file", entry.name)}
+		}
+		target := filepath.Join(absWS, ".git", entry.name)
+		// Git's `is_git_directory()` treats a symlinked HEAD as a legacy symref rather than a
+		// regular file containing `ref: refs/heads/...`, causing `git diff` to fail with
+		// "Not a git repository". Copy small regular metadata files (HEAD) instead of symlinking.
+		if entry.name == "HEAD" {
+			hf, openErr := root.Open(rel)
+			if openErr != nil {
+				cleanup()
+				return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open .git/HEAD: %v", openErr)}
+			}
+			headData, readErr := io.ReadAll(io.LimitReader(hf, 4096))
+			_ = hf.Close()
+			if readErr != nil {
+				cleanup()
+				return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("read .git/HEAD: %v", readErr)}
+			}
+			if writeErr := os.WriteFile(filepath.Join(safeGitDir, "HEAD"), headData, 0o600); writeErr != nil {
+				cleanup()
+				return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("write synthetic HEAD: %v", writeErr)}
+			}
+			continue
+		}
+		if err := os.Symlink(target, filepath.Join(safeGitDir, entry.name)); err != nil {
+			cleanup()
+			return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("link .git/%s: %v", entry.name, err)}
+		}
+	}
+
+	return safeGitDir, remotes, cleanup, nil
+}
+
+// validateGitWorkspace verifies workspace/.git and returns the parsed remotes map
+// without leaving a synthetic gitdir on disk.
+func validateGitWorkspace(workspace string) (map[string]*gitRemoteConfig, error) {
+	_, remotes, cleanup, err := prepareSafeGitDir(workspace)
 	if err != nil {
-		return nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("read .git/config: %v", err)}
-	}
-	if int64(len(cfgBytes)) > maxGitConfigBytes {
-		return nil, &capError{code: protocol.ErrCodePolicyDenied, msg: ".git/config exceeds maximum allowed size"}
-	}
-
-	if err := inspectGitConfig(string(cfgBytes), remotes); err != nil {
 		return nil, err
 	}
+	cleanup()
 	return remotes, nil
 }
 
-var forbiddenGitConfigPatterns = []string{
-	"include.path",
-	"includeif",
-	"core.worktree",
-	"core.fsmonitor",
-	"core.sshcommand",
-	"core.hookspath",
-	"core.pager",
-	"core.askpass",
-	"core.gitproxy",
-	"diff.external",
-	"credential.helper",
-	"uploadpack",
-	"receivepack",
-	"filter.",
-	"ext::",
-	"protocol.ext",
+func isAllowedCoreGitKey(keyLower string) bool {
+	switch keyLower {
+	case "repositoryformatversion", "filemode", "bare", "logallrefupdates", "ignorecase", "precomposeunicode":
+		return true
+	default:
+		return false
+	}
 }
 
-func inspectGitConfig(content string, remotes map[string]*gitRemoteConfig) error {
-	// Fast substring check across the full lowercased config for defense-in-depth.
-	lowerFull := strings.ToLower(content)
-	for _, pat := range forbiddenGitConfigPatterns {
-		if strings.Contains(lowerFull, pat) {
-			return &capError{
-				code: protocol.ErrCodePolicyDenied,
-				msg:  fmt.Sprintf("untrusted .git/config contains forbidden directive %q", pat),
+func isAllowedRemoteGitKey(keyLower string) bool {
+	switch keyLower {
+	case "url", "pushurl", "fetch":
+		return true
+	default:
+		return false
+	}
+}
+
+// findSectionHeaderEnd locates the closing ']' of a git config section header
+// starting at s[0] == '[', respecting quoted subsection names.
+func findSectionHeaderEnd(s string) int {
+	inQuotes := false
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuotes {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inQuotes = false
 			}
+			continue
+		}
+		if c == '"' {
+			inQuotes = true
+			continue
+		}
+		if c == ']' {
+			return i
 		}
 	}
+	return -1
+}
 
-	// Structured INI parse to catch section-scoped directives (e.g. [core] fsmonitor = ...)
-	// and extract remote URLs.
+func formatGitConfigValue(val string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if c == '\\' || c == '"' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func inspectAndSanitizeGitConfig(content string, remotes map[string]*gitRemoteConfig) (string, error) {
+	if strings.ContainsRune(content, 0) {
+		return "", &capError{code: protocol.ErrCodePolicyDenied, msg: ".git/config contains NUL byte"}
+	}
+
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	scanner.Buffer(make([]byte, 0, 16*1024), int(maxGitConfigBytes))
 
 	curSection := ""
 	curSubsection := ""
 	var pendingLine string
+	var sanitized strings.Builder
+
+	emitSectionHeader := func(secLower, sub string) error {
+		if strings.ContainsAny(sub, "\r\n\x00\"") {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: "invalid characters in .git/config subsection header"}
+		}
+		if sub == "" {
+			fmt.Fprintf(&sanitized, "[%s]\n", secLower)
+		} else {
+			fmt.Fprintf(&sanitized, "[%s %q]\n", secLower, sub)
+		}
+		return nil
+	}
+
+	handleKV := func(entry string) error {
+		if curSection == "" {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: ".git/config entry outside any section header"}
+		}
+		key := entry
+		val := "true"
+		if eqIdx := strings.IndexByte(entry, '='); eqIdx >= 0 {
+			key = strings.TrimSpace(entry[:eqIdx])
+			val = stripGitConfigValue(entry[eqIdx+1:])
+		} else {
+			key = stripGitConfigValue(entry)
+		}
+		if !gitConfigKeyRe.MatchString(key) {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("invalid .git/config key %q", key)}
+		}
+		if strings.ContainsAny(val, "\r\n\x00") {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("invalid control character in .git/config value for %q", key)}
+		}
+
+		secLower := strings.ToLower(curSection)
+		keyLower := strings.ToLower(key)
+		valLower := strings.ToLower(val)
+
+		if strings.Contains(valLower, "ext::") {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: "forbidden ext:: transport in .git/config"}
+		}
+
+		switch secLower {
+		case "core":
+			if curSubsection != "" {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: "forbidden subsection under [core] in .git/config"}
+			}
+			if !isAllowedCoreGitKey(keyLower) {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden .git/config directive core.%s", keyLower)}
+			}
+			if keyLower == "repositoryformatversion" && val != "0" {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("unsupported core.repositoryformatversion=%q in .git/config", val)}
+			}
+		case "remote":
+			if !isValidGitRemoteName(curSubsection) {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("invalid remote name %q in .git/config", curSubsection)}
+			}
+			if !isAllowedRemoteGitKey(keyLower) {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden .git/config directive remote.%s", keyLower)}
+			}
+			rc := remotes[curSubsection]
+			if rc == nil {
+				rc = &gitRemoteConfig{}
+				remotes[curSubsection] = rc
+			}
+			if keyLower == "url" {
+				rc.URLs = append(rc.URLs, val)
+			} else if keyLower == "pushurl" {
+				rc.PushURLs = append(rc.PushURLs, val)
+			}
+		case "branch":
+			if curSubsection == "" {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: "forbidden bare [branch] section in .git/config"}
+			}
+		default:
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden .git/config section [%s]", curSection)}
+		}
+
+		fmt.Fprintf(&sanitized, "\t%s = %s\n", keyLower, formatGitConfigValue(val))
+		return nil
+	}
 
 	for scanner.Scan() {
 		rawLine := scanner.Text()
@@ -642,97 +874,56 @@ func inspectGitConfig(content string, remotes map[string]*gitRemoteConfig) error
 			continue
 		}
 
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-			continue
-		}
-
-		if strings.HasPrefix(line, "[") {
-			endIdx := strings.Index(line, "]")
-			if endIdx < 0 {
-				return &capError{code: protocol.ErrCodePolicyDenied, msg: "malformed section header in .git/config"}
+		rest := strings.TrimSpace(rawLine)
+		for rest != "" {
+			if strings.HasPrefix(rest, "#") || strings.HasPrefix(rest, ";") {
+				break
 			}
-			header := strings.TrimSpace(line[1:endIdx])
-			curSection, curSubsection = parseGitConfigSectionHeader(header)
-			secLower := strings.ToLower(curSection)
-			subLower := strings.ToLower(curSubsection)
-			switch secLower {
-			case "include", "includeif":
-				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden .git/config section [%s]", curSection)}
-			case "filter":
-				return &capError{code: protocol.ErrCodePolicyDenied, msg: "forbidden .git/config [filter] section"}
-			case "credential":
-				return &capError{code: protocol.ErrCodePolicyDenied, msg: "forbidden .git/config [credential] section"}
-			case "protocol":
-				if subLower == "ext" || subLower == "file" || subLower == "" {
-					return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden .git/config [protocol %q] section", curSubsection)}
+			if strings.HasPrefix(rest, "[") {
+				endIdx := findSectionHeaderEnd(rest)
+				if endIdx < 0 {
+					return "", &capError{code: protocol.ErrCodePolicyDenied, msg: "malformed section header in .git/config"}
 				}
-			case "alias":
-				return &capError{code: protocol.ErrCodePolicyDenied, msg: "forbidden .git/config [alias] section"}
-			}
-			continue
-		}
-
-		// Parse key = value (strip unquoted inline comments).
-		key := line
-		val := ""
-		if eqIdx := strings.IndexByte(line, '='); eqIdx >= 0 {
-			key = strings.TrimSpace(line[:eqIdx])
-			val = stripGitConfigValue(line[eqIdx+1:])
-		}
-		secLower := strings.ToLower(curSection)
-		keyLower := strings.ToLower(key)
-		valLower := strings.ToLower(val)
-
-		if strings.Contains(valLower, "ext::") {
-			return &capError{code: protocol.ErrCodePolicyDenied, msg: "forbidden ext:: transport in .git/config"}
-		}
-
-		switch secLower {
-		case "core":
-			switch keyLower {
-			case "worktree", "fsmonitor", "sshcommand", "hookspath", "pager", "askpass", "gitproxy", "editor", "attributesfile", "excludesfile", "alternateobjectdirectories":
-				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden .git/config directive core.%s", keyLower)}
-			}
-		case "diff":
-			switch keyLower {
-			case "external", "textconv", "command":
-				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden .git/config directive diff.%s", keyLower)}
-			}
-		case "url":
-			if keyLower == "insteadof" || keyLower == "pushinsteadof" {
-				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden .git/config directive url.%s", keyLower)}
-			}
-		case "remote":
-			if keyLower == "uploadpack" || keyLower == "receivepack" || keyLower == "proxy" {
-				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden .git/config directive remote.%s", keyLower)}
-			}
-			if curSubsection != "" {
-				rc := remotes[curSubsection]
-				if rc == nil {
-					rc = &gitRemoteConfig{}
-					remotes[curSubsection] = rc
+				header := strings.TrimSpace(rest[1:endIdx])
+				curSection, curSubsection = parseGitConfigSectionHeader(header)
+				secLower := strings.ToLower(curSection)
+				switch secLower {
+				case "core":
+					if curSubsection != "" {
+						return "", &capError{code: protocol.ErrCodePolicyDenied, msg: "forbidden subsection in [core]"}
+					}
+				case "remote":
+					if !isValidGitRemoteName(curSubsection) {
+						return "", &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("invalid [remote %q] section in .git/config", curSubsection)}
+					}
+				case "branch":
+					if curSubsection == "" {
+						return "", &capError{code: protocol.ErrCodePolicyDenied, msg: "forbidden bare [branch] section in .git/config"}
+					}
+				default:
+					return "", &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden .git/config section [%s]", curSection)}
 				}
-				if keyLower == "url" {
-					rc.URLs = append(rc.URLs, val)
-				} else if keyLower == "pushurl" {
-					rc.PushURLs = append(rc.PushURLs, val)
+				if err := emitSectionHeader(secLower, curSubsection); err != nil {
+					return "", err
 				}
+				// Continue parsing any trailing directive on the same line (blocks `[core] worktree = ...` bypass!).
+				rest = strings.TrimSpace(rest[endIdx+1:])
+				continue
 			}
-		case "protocol":
-			if keyLower == "allow" {
-				return &capError{code: protocol.ErrCodePolicyDenied, msg: "forbidden .git/config directive protocol.allow"}
-			}
-		}
 
-		if keyLower == "uploadpack" || keyLower == "receivepack" || keyLower == "fsmonitor" || keyLower == "sshcommand" || keyLower == "hookspath" || keyLower == "askpass" || keyLower == "gitproxy" || keyLower == "helper" {
-			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden .git/config key %q", key)}
+			if err := handleKV(rest); err != nil {
+				return "", err
+			}
+			break
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("scan .git/config: %v", err)}
+		return "", &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("scan .git/config: %v", err)}
 	}
-	return nil
+	if pendingLine != "" {
+		return "", &capError{code: protocol.ErrCodePolicyDenied, msg: "unterminated line continuation in .git/config"}
+	}
+	return sanitized.String(), nil
 }
 
 func parseGitConfigSectionHeader(header string) (section, subsection string) {
@@ -809,7 +1000,14 @@ func isValidGitRefName(ref string) bool {
 	return true
 }
 
-func validateRemoteURLs(remotes map[string]*gitRemoteConfig, remote string, checkPush bool) error {
+func (b *Broker) validateRemoteURLs(
+	ctx context.Context,
+	env protocol.Envelope,
+	role string,
+	remotes map[string]*gitRemoteConfig,
+	remote string,
+	checkPush bool,
+) error {
 	rc, ok := remotes[remote]
 	if !ok || (len(rc.URLs) == 0 && len(rc.PushURLs) == 0) {
 		return &capError{code: protocol.ErrCodeInvalidArgs, msg: fmt.Sprintf("git remote %q is not configured in .git/config", remote)}
@@ -820,6 +1018,10 @@ func validateRemoteURLs(remotes map[string]*gitRemoteConfig, remote string, chec
 	}
 	if len(urlsToCheck) == 0 {
 		return &capError{code: protocol.ErrCodeInvalidArgs, msg: fmt.Sprintf("git remote %q has no configured URL", remote)}
+	}
+	method := http.MethodGet
+	if checkPush {
+		method = http.MethodPost
 	}
 	for _, u := range urlsToCheck {
 		trimmed := strings.TrimSpace(u)
@@ -832,6 +1034,28 @@ func validateRemoteURLs(remotes map[string]*gitRemoteConfig, remote string, chec
 		}
 		if strings.ContainsAny(trimmed, " \t\r\n\x00") {
 			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q URL contains invalid whitespace", remote)}
+		}
+		parsed, err := url.Parse(trimmed)
+		if err != nil || parsed.Hostname() == "" {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q has invalid URL %q", remote, trimmed)}
+		}
+		if parsed.User != nil {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q URL must not embed userinfo credentials", remote)}
+		}
+		dec := b.engine.CheckDomain(env.SandboxID, env.SessionID, role, parsed.Host, method)
+		if !dec.Allowed {
+			code := protocol.ErrCodePolicyDenied
+			if dec.RequireApproval {
+				code = protocol.ErrCodeApprovalRequired
+			}
+			return &capError{code: code, msg: dec.Reason}
+		}
+		if dialErr := ValidateHostForDial(ctx, parsed.Hostname()); dialErr != nil {
+			var ssrfErr *ssrfBlockedError
+			if errors.As(dialErr, &ssrfErr) {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: ssrfErr.reason}
+			}
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q host check failed: %v", remote, dialErr)}
 		}
 	}
 	return nil
@@ -883,21 +1107,31 @@ func readCurrentGitBranchSafely(workspace string) (string, error) {
 }
 
 func (b *Broker) runGit(ctx context.Context, workspace string, readOnly bool, gitArgs ...string) (*GitCommandResult, error) {
-	if _, err := validateGitWorkspace(workspace); err != nil {
+	safeGitDir, _, cleanup, err := prepareSafeGitDir(workspace)
+	if err != nil {
 		return nil, err
 	}
+	defer cleanup()
+	return b.runGitWithDir(ctx, workspace, safeGitDir, readOnly, gitArgs...)
+}
 
-	fullArgs := make([]string, 0, len(gitHardenedPrefixArgs)+len(gitArgs))
+func (b *Broker) runGitWithDir(ctx context.Context, workspace, safeGitDir string, readOnly bool, gitArgs ...string) (*GitCommandResult, error) {
+	fullArgs := make([]string, 0, len(gitHardenedPrefixArgs)+len(gitArgs)+6)
+	fullArgs = append(fullArgs, "--git-dir="+safeGitDir, "--work-tree="+workspace)
 	fullArgs = append(fullArgs, gitHardenedPrefixArgs...)
+	if readOnly {
+		fullArgs = append(fullArgs, "-c", "core.sshCommand=/bin/false")
+	}
 	fullArgs = append(fullArgs, gitArgs...)
 
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Dir = workspace
+
+	pathEnv := os.Getenv("PATH")
+	if pathEnv == "" {
+		pathEnv = "/usr/bin:/bin"
+	}
 	if readOnly {
-		pathEnv := os.Getenv("PATH")
-		if pathEnv == "" {
-			pathEnv = "/usr/bin:/bin"
-		}
 		cmd.Env = []string{
 			"PATH=" + pathEnv,
 			"HOME=/nonexistent",
@@ -909,25 +1143,32 @@ func (b *Broker) runGit(ctx context.Context, workspace string, readOnly bool, gi
 			"GIT_LITERAL_PATHSPECS=1",
 		}
 	} else {
-		// Runs on host so host SSH_AUTH_SOCK / GITHUB_TOKEN / GIT_SSL_CAINFO work
-		// strictly on the host side without ever entering the sandbox, while blocking
-		// dangerous GIT_* repository/command overrides.
-		baseEnv := os.Environ()
-		filtered := make([]string, 0, len(baseEnv)+3)
-		for _, kv := range baseEnv {
-			k, _, _ := strings.Cut(kv, "=")
-			switch k {
-			case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-				"GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_PROXY_COMMAND":
-				continue
-			}
-			filtered = append(filtered, kv)
-		}
-		cmd.Env = append(filtered,
+		// Strict minimal allowlist for networked git operations — never leak host HOME,
+		// SSH_AUTH_SOCK, GITHUB_TOKEN, LOCKAI_API_TOKEN, or arbitrary host environment variables.
+		envList := []string{
+			"PATH=" + pathEnv,
+			"HOME=/nonexistent",
 			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
 			"GIT_TERMINAL_PROMPT=0",
 			"GIT_LITERAL_PATHSPECS=1",
-		)
+		}
+		if lang := os.Getenv("LANG"); lang != "" {
+			envList = append(envList, "LANG="+lang)
+		} else {
+			envList = append(envList, "LANG=C")
+		}
+		if lcAll := os.Getenv("LC_ALL"); lcAll != "" {
+			envList = append(envList, "LC_ALL="+lcAll)
+		} else {
+			envList = append(envList, "LC_ALL=C")
+		}
+		for _, k := range []string{"GIT_SSL_CAINFO", "SSL_CERT_FILE", "SSL_CERT_DIR"} {
+			if v := os.Getenv(k); v != "" {
+				envList = append(envList, k+"="+v)
+			}
+		}
+		cmd.Env = envList
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -1264,11 +1505,12 @@ func (b *Broker) handleGitFetch(ctx context.Context, env protocol.Envelope, role
 	if err != nil {
 		return nil, err
 	}
-	remotes, err := validateGitWorkspace(ws)
+	safeGitDir, remotes, cleanup, err := prepareSafeGitDir(ws)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateRemoteURLs(remotes, remote, false); err != nil {
+	defer cleanup()
+	if err := b.validateRemoteURLs(ctx, env, role, remotes, remote, false); err != nil {
 		return nil, err
 	}
 
@@ -1284,7 +1526,7 @@ func (b *Broker) handleGitFetch(ctx context.Context, env protocol.Envelope, role
 		gitArgs = append(gitArgs, ref)
 	}
 
-	res, err := b.runGit(ctx, ws, false, gitArgs...)
+	res, err := b.runGitWithDir(ctx, ws, safeGitDir, false, gitArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -1342,11 +1584,12 @@ func (b *Broker) handleGitPush(ctx context.Context, env protocol.Envelope, role 
 		return nil, &capError{code: code, msg: pushDec.Reason}
 	}
 
-	remotes, err := validateGitWorkspace(ws)
+	safeGitDir, remotes, cleanup, err := prepareSafeGitDir(ws)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateRemoteURLs(remotes, remote, true); err != nil {
+	defer cleanup()
+	if err := b.validateRemoteURLs(ctx, env, role, remotes, remote, true); err != nil {
 		return nil, err
 	}
 
@@ -1360,7 +1603,7 @@ func (b *Broker) handleGitPush(ctx context.Context, env protocol.Envelope, role 
 	}
 	gitArgs = append(gitArgs, "--", remote, "refs/heads/"+branch)
 
-	res, err := b.runGit(ctx, ws, false, gitArgs...)
+	res, err := b.runGitWithDir(ctx, ws, safeGitDir, false, gitArgs...)
 	if err != nil {
 		return nil, err
 	}

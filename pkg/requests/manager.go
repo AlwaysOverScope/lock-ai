@@ -102,7 +102,19 @@ func (m *Manager) Submit(ctx context.Context, sandboxID, sessionID, agentName st
 	now := m.now().UTC()
 	var meta map[string]string
 	if len(p.Metadata) > 0 {
-		meta = maps.Clone(p.Metadata)
+		// Strip reserved grant classification / tracking metadata keys so untrusted
+		// sandbox agents cannot escalate or spoof grant types via Metadata.
+		meta = make(map[string]string, len(p.Metadata))
+		for k, v := range p.Metadata {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "grant_kind", "permission_type", "grant_id", "grant_target", "grant_ids":
+				continue
+			}
+			meta[k] = v
+		}
+		if len(meta) == 0 {
+			meta = nil
+		}
 	}
 	var spec json.RawMessage
 	if len(p.Spec) > 0 {
@@ -497,7 +509,7 @@ func (m *Manager) applyPermissionGrant(req *AgentRequest, actor, note string, tt
 		reason = "approved request " + req.ID
 	}
 
-	grantKind, target := classifyPermissionTarget(req.Target, req.Metadata)
+	grantKind, target := classifyPermissionTarget(req.Target)
 	var methods []string
 	if rawMethods := strings.TrimSpace(req.Metadata["methods"]); rawMethods != "" {
 		for _, part := range strings.Split(rawMethods, ",") {
@@ -554,10 +566,10 @@ var capabilityNamespaces = []string{
 	"tool.",
 }
 
-func classifyPermissionTarget(rawTarget string, meta map[string]string) (string, string) {
+func classifyPermissionTarget(rawTarget string) (string, string) {
 	target := strings.TrimSpace(rawTarget)
 
-	// 1. Explicit prefix on target.
+	// 1. Explicit prefix on target (visibly displayed to operator during review).
 	lower := strings.ToLower(target)
 	switch {
 	case strings.HasPrefix(lower, "domain:"):
@@ -570,19 +582,7 @@ func classifyPermissionTarget(rawTarget string, meta map[string]string) (string,
 		return policy.GrantKindGitPush, strings.TrimSpace(target[len("git_push:"):])
 	}
 
-	// 2. Explicit metadata hint.
-	if meta != nil {
-		hint := strings.ToLower(strings.TrimSpace(meta["grant_kind"]))
-		if hint == "" {
-			hint = strings.ToLower(strings.TrimSpace(meta["permission_type"]))
-		}
-		switch hint {
-		case policy.GrantKindDomain, policy.GrantKindCapability, policy.GrantKindGitPush:
-			return hint, target
-		}
-	}
-
-	// 3. Heuristic inference: capability namespaces vs DNS domain names.
+	// 2. Heuristic inference: capability namespaces vs DNS domain names.
 	for _, ns := range capabilityNamespaces {
 		if strings.HasPrefix(lower, ns) {
 			return policy.GrantKindCapability, target
