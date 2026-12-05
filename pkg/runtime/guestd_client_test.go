@@ -542,3 +542,51 @@ func TestQemuOpenSessionStreamValidation(t *testing.T) {
 		t.Fatal("expected error for invalid guest vsock CID < 3")
 	}
 }
+
+func TestSecurityRound2GuestExecRequestReadOnlyAndEnvFiltering(t *testing.T) {
+	info := &SandboxInfo{ID: "sb-vm", VsockCID: 5}
+	spec := SandboxSpec{
+		ID:          "sb-vm",
+		UseLandlock: false,
+		ExtraEnv: map[string]string{
+			"LD_PRELOAD":        "/workspace/evil.so",
+			"GCONV_PATH":        "/workspace/gconv",
+			"TMPDIR":            "/etc",
+			"LOCKAI_ROLE":       "forged-role",
+			"LOCKAI_SESSION_ID": "forged-session",
+			"SAFE_KEY":          "ok",
+		},
+	}
+	cmd := CommandSpec{
+		Args:              []string{"/bin/sh"},
+		SessionID:         "sess-ro",
+		AgentName:         "reviewer",
+		Role:              "reviewer",
+		ReadOnlyWorkspace: true,
+		Env: map[string]string{
+			"LD_LIBRARY_PATH": "/workspace/lib",
+			"BASH_ENV":        "/workspace/rc",
+		},
+	}
+	req := buildGuestExecRequest(info, spec, cmd, 80, 24)
+	if !req.ReadOnlyWorkspace {
+		t.Fatalf("expected ReadOnlyWorkspace=true propagated to GuestExecRequest")
+	}
+	if !req.UseLandlock {
+		t.Fatalf("expected UseLandlock enabled when ReadOnlyWorkspace=true")
+	}
+	for _, blockedKey := range []string{"LD_PRELOAD", "LD_LIBRARY_PATH", "GCONV_PATH", "BASH_ENV", "TMPDIR"} {
+		if v, exists := req.Env[blockedKey]; exists {
+			t.Fatalf("forbidden env key %s=%q leaked into GuestExecRequest: %v", blockedKey, v, req.Env)
+		}
+	}
+	if req.Env["LOCKAI_ROLE"] != "reviewer" {
+		t.Fatalf("expected LOCKAI_ROLE=reviewer (not forged), got %q", req.Env["LOCKAI_ROLE"])
+	}
+	if req.Env["LOCKAI_SESSION_ID"] != "sess-ro" {
+		t.Fatalf("expected LOCKAI_SESSION_ID=sess-ro (not forged), got %q", req.Env["LOCKAI_SESSION_ID"])
+	}
+	if req.Env["SAFE_KEY"] != "ok" {
+		t.Fatalf("expected SAFE_KEY=ok preserved in GuestExecRequest.Env: %v", req.Env)
+	}
+}

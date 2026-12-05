@@ -379,7 +379,7 @@ func TestLiveHotReloadAndProver(t *testing.T) {
 			name:         "broad_tld_wildcard",
 			mutate:       func(p *Policy) { p.Network.AllowDomains = append(p.Network.AllowDomains, DomainRule{Domain: "*.com"}) },
 			expectedCode: "BROAD_WILDCARD_DOMAIN",
-			expectedRisk: RiskHigh,
+			expectedRisk: RiskCritical,
 		},
 		{
 			name: "push_to_main",
@@ -881,7 +881,11 @@ func TestSecurityWildcardNeverMatchesLiteralIPAndPrivateIPGating(t *testing.T) {
 	if dec := eng.CheckDomain("sb1", "s1", "coder", "127.0.0.1", "GET"); !dec.Allowed {
 		t.Fatalf("expected explicit exact 127.0.0.1 rule to remain allowed, got %+v", dec)
 	}
-	for _, priv := range []string{"10.0.0.5", "192.168.1.1", "172.16.0.1", "::1", "::ffff:10.0.0.5"} {
+	for _, priv := range []string{
+		"10.0.0.5", "192.168.1.1", "172.16.0.1", "::1", "::ffff:10.0.0.5",
+		"198.18.0.1", "64:ff9b::127.0.0.1", "64:ff9b:1::10.0.0.1",
+		"2002:7f00:0001::1", "fec0::1", "::127.0.0.1",
+	} {
 		if dec := eng.CheckDomain("sb1", "s1", "coder", priv, "GET"); dec.Allowed {
 			t.Fatalf("expected private/loopback IP %q blocked when AllowPrivateIPs=false, got %+v", priv, dec)
 		}
@@ -893,5 +897,43 @@ func TestSecurityWildcardNeverMatchesLiteralIPAndPrivateIPGating(t *testing.T) {
 	eng2 := NewEngine(p2, nil)
 	if dec := eng2.CheckDomain("sb1", "s1", "coder", "10.0.0.5", "GET"); !dec.Allowed {
 		t.Fatalf("expected 10.0.0.5 allowed when DirectInternet=true and AllowPrivateIPs=true, got %+v", dec)
+	}
+}
+
+func TestSecurityRound2GrantAndProverHardening(t *testing.T) {
+	// 1. ValidateGrant MUST reject <remote>:* and empty branch patterns.
+	for _, bad := range []string{"*", "origin:*", "origin: *", "origin:", "upstream:**"} {
+		if err := ValidateGrant(TempGrant{Kind: GrantKindGitPush, Target: bad}); err == nil {
+			t.Fatalf("expected ValidateGrant to reject git_push target %q", bad)
+		}
+	}
+	if err := ValidateGrant(TempGrant{Kind: GrantKindGitPush, Target: "origin:feat/safe"}); err != nil {
+		t.Fatalf("expected ValidateGrant to allow origin:feat/safe, got %v", err)
+	}
+
+	// 2. Prover flags allow_private_ips, allow_host_export, and sensitive host paths + ancestors.
+	base := DefaultPolicy()
+
+	privPol := base.Clone()
+	privPol.Network.AllowPrivateIPs = true
+	repPriv := ProveChange(base, privPol)
+	if repPriv.MaxRisk != RiskHigh {
+		t.Fatalf("expected RiskHigh for allow_private_ips, got %s (%+v)", repPriv.MaxRisk, repPriv.Findings)
+	}
+
+	expPol := base.Clone()
+	expPol.Filesystem.AllowHostExport = true
+	repExp := ProveChange(base, expPol)
+	if repExp.MaxRisk != RiskHigh {
+		t.Fatalf("expected RiskHigh for allow_host_export, got %s (%+v)", repExp.MaxRisk, repExp.Findings)
+	}
+
+	for _, pth := range []string{"~", "/home", "/Users", "/run", "/var"} {
+		p := base.Clone()
+		p.Filesystem.ReadOnlyPaths = append(p.Filesystem.ReadOnlyPaths, pth)
+		rep := ProveChange(base, p)
+		if !rep.HasCritical() {
+			t.Fatalf("expected critical finding for sensitive host path %q, got %+v", pth, rep.Findings)
+		}
 	}
 }

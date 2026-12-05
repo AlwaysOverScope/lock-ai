@@ -26,6 +26,14 @@ func LoadPolicyFile(path string) (Policy, error) {
 	}
 	defer f.Close()
 
+	fi, err := f.Stat()
+	if err != nil {
+		return Policy{}, fmt.Errorf("stat policy file %q: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return Policy{}, fmt.Errorf("policy file %q must be a regular file", path)
+	}
+
 	data, err := io.ReadAll(io.LimitReader(f, MaxPolicyBytes+1))
 	if err != nil {
 		return Policy{}, fmt.Errorf("read policy file %q: %w", path, err)

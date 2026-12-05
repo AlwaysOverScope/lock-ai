@@ -58,6 +58,9 @@ func (r ProofReport) HasCritical() bool {
 
 var sensitiveHostPaths = []string{
 	"/",
+	"~",
+	"/home",
+	"/Users",
 	"/etc/shadow",
 	"/etc/sudoers",
 	"/etc",
@@ -68,6 +71,7 @@ var sensitiveHostPaths = []string{
 	"~/.kube",
 	"/var/run/docker.sock",
 	"/run/docker.sock",
+	"/run",
 	"/var/run",
 	"/proc",
 	"/sys",
@@ -133,6 +137,14 @@ func ProveChange(current, proposed Policy) ProofReport {
 			"direct_internet is true; sandboxes must not have unrestricted direct internet access",
 		)
 	}
+	if proposed.Network.AllowPrivateIPs {
+		addFinding(
+			RiskHigh,
+			"ALLOW_PRIVATE_IPS_ENABLED",
+			"network.allow_private_ips",
+			"allow_private_ips is true; permits outbound access to private/loopback IP ranges",
+		)
+	}
 
 	// 3. Domain rules (global + session overrides): wildcard checks & diff.
 	curDomains := make(map[string]bool)
@@ -171,7 +183,7 @@ func ProveChange(current, proposed Policy) ProofReport {
 			)
 		} else if isBroadWildcardDomain(dom) {
 			addFinding(
-				RiskHigh,
+				RiskCritical,
 				"BROAD_WILDCARD_DOMAIN",
 				field,
 				fmt.Sprintf("broad subdomain wildcard %q matches an entire TLD", dr.Domain),
@@ -363,6 +375,14 @@ func ProveChange(current, proposed Policy) ProofReport {
 			)
 		}
 	}
+	if proposed.Filesystem.AllowHostExport {
+		addFinding(
+			RiskHigh,
+			"HOST_EXPORT_ENABLED",
+			"filesystem.allow_host_export",
+			"allow_host_export is true; sandbox may write artifacts to host export_dir",
+		)
+	}
 	if strings.TrimSpace(proposed.Filesystem.ExportDir) != "" {
 		if matched, sens := isSensitiveHostPath(proposed.Filesystem.ExportDir); matched {
 			addFinding(
@@ -455,7 +475,7 @@ func isSensitiveHostPath(p string) (bool, string) {
 			}
 			continue
 		}
-		if cleaned == sens || strings.HasPrefix(cleaned, sens+"/") {
+		if cleaned == sens || strings.HasPrefix(cleaned, sens+"/") || strings.HasPrefix(sens, cleaned+"/") {
 			return true, sens
 		}
 		// Also catch /home/<user>/.ssh or /Users/<user>/.ssh

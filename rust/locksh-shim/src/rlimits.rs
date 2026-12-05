@@ -14,6 +14,8 @@ pub const RLIMIT_CPU: c_int = 0;
 pub const RLIMIT_FSIZE: c_int = 1;
 /// Maximum size in bytes of the process data/heap segment (safe for Go/Node/Python runtimes).
 pub const RLIMIT_DATA: c_int = 2;
+/// Maximum size in bytes of a core dump file (always set to 0 to prevent secret/token leaks).
+pub const RLIMIT_CORE: c_int = 4;
 /// Maximum number of processes/threads for the real user ID.
 pub const RLIMIT_NPROC: c_int = 6;
 /// Maximum number of open file descriptors.
@@ -116,6 +118,12 @@ pub fn apply_limit(resource: c_int, requested: u64) -> io::Result<Rlimit> {
     Ok(target)
 }
 
+/// Unconditionally disables core dumps (`RLIMIT_CORE = {0, 0}`) so crashed
+/// sandboxed processes can never leak session tokens or process memory to disk.
+pub fn disable_core_dumps() -> io::Result<Rlimit> {
+    apply_limit(RLIMIT_CORE, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +188,15 @@ mod tests {
         let empty = ResourceLimits::default();
         assert!(empty.is_empty());
         assert!(empty.apply().is_ok());
+    }
+
+    #[test]
+    fn test_disable_core_dumps_zeroes_rlimit_core() {
+        let applied = disable_core_dumps().expect("disable_core_dumps failed");
+        assert_eq!(applied.rlim_cur, 0);
+        assert_eq!(applied.rlim_max, 0);
+        let cur = get_limit(RLIMIT_CORE).expect("get_limit(RLIMIT_CORE) failed");
+        assert_eq!(cur.rlim_cur, 0);
+        assert_eq!(cur.rlim_max, 0);
     }
 }

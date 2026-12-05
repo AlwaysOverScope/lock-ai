@@ -978,3 +978,75 @@ func TestBwrapReadOnlyWorkspaceArg(t *testing.T) {
 		t.Fatalf("expected Landlock --rw /workspace for ReadOnlyWorkspace=false, got: %s", rwArgs)
 	}
 }
+
+func TestSecurityRound2BwrapMountAncestorsAndEnvFiltering(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ReadOnlyMounts MUST reject reserved paths AND any ancestor of a reserved path.
+	for _, badTarget := range []string{"/", "/usr", "/usr/local", "/usr/local/bin", "/etc", "/run", "/tmp", "/workspace"} {
+		err := validateSpecAndCommand(SandboxSpec{
+			ID:             "sb-mnt",
+			ReadOnlyMounts: []Mount{{Source: srcDir, Target: badTarget, ReadOnly: true}},
+		}, CommandSpec{Args: []string{"/bin/true"}})
+		if err == nil {
+			t.Fatalf("expected ReadOnlyMount target %q rejected", badTarget)
+		}
+	}
+	// A safe non-reserved mount target like /data/ref is still permitted.
+	if err := validateSpecAndCommand(SandboxSpec{
+		ID:             "sb-mnt",
+		ReadOnlyMounts: []Mount{{Source: srcDir, Target: "/data/ref", ReadOnly: true}},
+	}, CommandSpec{Args: []string{"/bin/true"}}); err != nil {
+		t.Fatalf("expected safe ReadOnlyMount /data/ref accepted, got %v", err)
+	}
+
+	// 2. Dynamic linker, glibc, shell injection, and protected LOCKAI_* env vars MUST be stripped.
+	drv := NewBwrapDriver()
+	ws := filepath.Join(tmp, "ws")
+	info := &SandboxInfo{ID: "sb-env", WorkspaceDir: ws}
+	args := drv.BuildArgs(info, SandboxSpec{
+		ID:       "sb-env",
+		StateDir: tmp,
+		ExtraEnv: map[string]string{
+			"LD_PRELOAD":       "/workspace/evil.so",
+			"LD_LIBRARY_PATH":  "/workspace/lib",
+			"GCONV_PATH":       "/workspace/gconv",
+			"BASH_ENV":         "/workspace/pwn.sh",
+			"TMPDIR":           "/etc",
+			"LOCKAI_ROLE":      "admin",
+			"LOCKAI_LANDLOCK":  "0",
+			"SAFE_USER_OPTION": "hello",
+		},
+	}, CommandSpec{
+		Args: []string{"/bin/true"},
+		Env: map[string]string{
+			"LD_AUDIT":          "/workspace/audit.so",
+			"LOCKAI_SESSION_ID": "forged",
+		},
+		SessionID: "real-sess",
+		Role:      "coder",
+	})
+	joined := strings.Join(args, " ")
+	for _, forbidden := range []string{
+		"--setenv LD_PRELOAD",
+		"--setenv LD_LIBRARY_PATH",
+		"--setenv LD_AUDIT",
+		"--setenv GCONV_PATH",
+		"--setenv BASH_ENV",
+		"--setenv TMPDIR /etc",
+		"--setenv LOCKAI_ROLE admin",
+		"--setenv LOCKAI_LANDLOCK",
+		"--setenv LOCKAI_SESSION_ID forged",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("forbidden env injection %q present in bwrap args: %s", forbidden, joined)
+		}
+	}
+	if !strings.Contains(joined, "--setenv SAFE_USER_OPTION hello") {
+		t.Fatalf("expected SAFE_USER_OPTION preserved in bwrap args: %s", joined)
+	}
+}

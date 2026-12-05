@@ -37,6 +37,9 @@ const (
 	maxExportBytes        int64 = 100 * 1024 * 1024 // 100 MiB
 	maxExportFiles              = 5000
 	maxExportDirDepth           = 64
+	maxSafeGitFiles             = 50000
+	maxSafeGitBytes       int64 = 256 * 1024 * 1024 // 256 MiB
+	maxSafeGitDirDepth          = 64
 )
 
 var (
@@ -451,13 +454,27 @@ func (b *Broker) handleWebFetch(ctx context.Context, env protocol.Envelope, role
 	defer resp.Body.Close()
 
 	maxBytes := maxBodyBytesForDomain(b.engine.Snapshot(), env.SessionID, role, resp.Request.URL.Host, method)
-	rawResp, truncated, strippedEncoding, err := readAndDecodeResponseBody(resp.Body, resp.Header.Get("Content-Encoding"), maxBytes)
+	readLimit := maxBytes
+	if b.secrets != nil {
+		if extra := int64(b.secrets.MaxSecretLen()); extra > 0 {
+			readLimit += extra
+		}
+	}
+	rawResp, overReadLimit, strippedEncoding, err := readAndDecodeResponseBody(resp.Body, resp.Header.Values("Content-Encoding"), readLimit)
 	if err != nil {
 		return nil, err
 	}
 
+	truncated := overReadLimit
 	if b.secrets != nil {
-		rawResp = b.secrets.Redact(rawResp)
+		var redTrunc bool
+		rawResp, redTrunc = b.secrets.RedactAndTruncate(rawResp, maxBytes)
+		if redTrunc {
+			truncated = true
+		}
+	} else if int64(len(rawResp)) > maxBytes {
+		rawResp = rawResp[:maxBytes]
+		truncated = true
 	}
 
 	respHeaders := make(map[string]string, len(resp.Header))
@@ -524,7 +541,7 @@ var gitHardenedPrefixArgs = []string{
 	"-c", "core.excludesFile=/dev/null",
 	"-c", "diff.external=",
 	"-c", "core.pager=cat",
-	"-c", "core.sshCommand=ssh",
+	"-c", "core.sshCommand=ssh -F /dev/null -o StrictHostKeyChecking=yes -o BatchMode=yes",
 	"-c", "core.gitProxy=",
 	"-c", "core.askPass=",
 	"-c", "credential.helper=",
@@ -543,14 +560,366 @@ type gitRemoteConfig struct {
 
 var gitConfigKeyRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]*$`)
 
-// prepareSafeGitDir reads workspace/.git/config ONCE via os.OpenRoot, strictly
-// validates & sanitizes every section/key against an explicit allowlist, and
-// constructs a host-owned temporary synthetic gitdir (with validated non-symlink
-// links to objects, refs, packed-refs, index, HEAD, logs, info, an empty hooks/
-// directory, and a 0600 host-owned sanitized config).
+// isForbiddenGitRelPath blocks git alternate object store pointers that would
+// allow host-side git commands to read objects from arbitrary host repositories.
+func isForbiddenGitRelPath(relSlash string) bool {
+	trimmed := strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(relSlash), "./"), ".git/")
+	return trimmed == "objects/info/alternates" || trimmed == "objects/info/http-alternates"
+}
+
+// copyRegularFileFromRoot copies a single validated regular file from root into
+// dstPath, enforcing file-count and total-byte caps and using fstat on the open
+// fd to defeat TOCTOU swaps with symlinks, FIFOs, sockets, or device nodes.
+func copyRegularFileFromRoot(root *os.Root, relSrc, dstPath string, totalFiles *int, totalBytes *int64) error {
+	relSlash := filepath.ToSlash(relSrc)
+	if isForbiddenGitRelPath(relSlash) {
+		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden git metadata file %q is blocked", relSlash)}
+	}
+	linfo, err := root.Lstat(relSrc)
+	if err != nil {
+		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("stat %q blocked: %v", relSlash, err)}
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("symlink %q in .git is blocked", relSlash)}
+	}
+	if !linfo.Mode().IsRegular() {
+		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("non-regular file %q in .git is blocked", relSlash)}
+	}
+	if *totalFiles+1 > maxSafeGitFiles {
+		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf(".git exceeds maximum file count (%d)", maxSafeGitFiles)}
+	}
+
+	in, err := root.Open(relSrc)
+	if err != nil {
+		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open %q blocked: %v", relSlash, err)}
+	}
+	defer in.Close()
+
+	fi, err := in.Stat()
+	if err != nil {
+		return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("fstat %q: %v", relSlash, err)}
+	}
+	if !fi.Mode().IsRegular() {
+		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("non-regular file %q in .git is blocked", relSlash)}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+		return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("mkdir synthetic gitdir parent: %v", err)}
+	}
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("create synthetic git file %q: %v", relSlash, err)}
+	}
+	defer out.Close()
+
+	remaining := maxSafeGitBytes - *totalBytes
+	if remaining < 0 {
+		remaining = 0
+	}
+	n, err := io.Copy(out, io.LimitReader(in, remaining+1))
+	if err != nil {
+		return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("copy %q: %v", relSlash, err)}
+	}
+	if n > remaining {
+		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf(".git exceeds maximum allowed size (%d bytes)", maxSafeGitBytes)}
+	}
+	if err := out.Close(); err != nil {
+		return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("close synthetic git file %q: %v", relSlash, err)}
+	}
+	*totalFiles++
+	*totalBytes += n
+	return nil
+}
+
+// copyGitTreeFromRoot recursively copies a validated directory tree from root
+// into dstDir, rejecting ANY symlink, non-regular file, or alternates pointer.
+func copyGitTreeFromRoot(root *os.Root, relSrc, dstDir string, depth int, totalFiles *int, totalBytes *int64) error {
+	if depth > maxSafeGitDirDepth {
+		return &capError{code: protocol.ErrCodePolicyDenied, msg: ".git directory nesting depth exceeded"}
+	}
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("mkdir synthetic git dir: %v", err)}
+	}
+	dir, err := root.Open(relSrc)
+	if err != nil {
+		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open %q blocked: %v", filepath.ToSlash(relSrc), err)}
+	}
+	dirInfo, statErr := dir.Stat()
+	if statErr != nil || !dirInfo.IsDir() {
+		_ = dir.Close()
+		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("%q must be a real directory", filepath.ToSlash(relSrc))}
+	}
+	entries, readErr := dir.ReadDir(-1)
+	_ = dir.Close()
+	if readErr != nil {
+		return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("readdir %q: %v", filepath.ToSlash(relSrc), readErr)}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, entry := range entries {
+		name := entry.Name()
+		childRel := filepath.Join(relSrc, name)
+		childSlash := filepath.ToSlash(childRel)
+		if isForbiddenGitRelPath(childSlash) {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden git metadata file %q is blocked", childSlash)}
+		}
+		linfo, err := root.Lstat(childRel)
+		if err != nil {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("stat %q blocked: %v", childSlash, err)}
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("symlink %q in .git is blocked", childSlash)}
+		}
+		if linfo.IsDir() {
+			if err := copyGitTreeFromRoot(root, childRel, filepath.Join(dstDir, name), depth+1, totalFiles, totalBytes); err != nil {
+				return err
+			}
+			continue
+		}
+		if !linfo.Mode().IsRegular() {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("non-regular file %q in .git is blocked", childSlash)}
+		}
+		if err := copyRegularFileFromRoot(root, childRel, filepath.Join(dstDir, name), totalFiles, totalBytes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func gitRootMkdirAll(r *os.Root, rel string) error {
+	clean := filepath.ToSlash(filepath.Clean(rel))
+	if clean == "." || clean == "" {
+		return nil
+	}
+	if strings.HasPrefix(clean, "/") || clean == ".." || strings.HasPrefix(clean, "../") {
+		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("unsafe git sync path %q", rel)}
+	}
+	parts := strings.Split(clean, "/")
+	cur := ""
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		err := r.Mkdir(cur, 0o700)
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, os.ErrExist) {
+			st, statErr := r.Lstat(cur)
+			if statErr != nil {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("stat git dir %q: %v", cur, statErr)}
+			}
+			if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("symlink or non-directory at %q is blocked", cur)}
+			}
+			continue
+		}
+		return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("create git dir %q: %v", cur, err)}
+	}
+	return nil
+}
+
+// syncSafeGitFetchBack copies ONLY validated new/updated regular files under
+// objects/, refs/, packed-refs, and FETCH_HEAD from the host-owned safeGitDir
+// back into workspace/.git via os.OpenRoot, rejecting any symlink at destination
+// and any alternates file.
+func syncSafeGitFetchBack(safeGitDir, workspace string) error {
+	absWS, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		absWS, err = filepath.Abs(workspace)
+		if err != nil {
+			return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("resolve workspace path: %v", err)}
+		}
+	}
+
+	wsRoot, err := os.OpenRoot(absWS)
+	if err != nil {
+		return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("open workspace root for sync: %v", err)}
+	}
+	defer wsRoot.Close()
+
+	dotGit, err := wsRoot.Lstat(".git")
+	if err != nil || dotGit.Mode()&os.ModeSymlink != 0 || !dotGit.IsDir() {
+		return &capError{code: protocol.ErrCodePolicyDenied, msg: ".git must be a real directory within workspace"}
+	}
+
+	safeRoot, err := os.OpenRoot(safeGitDir)
+	if err != nil {
+		return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("open synthetic gitdir for sync: %v", err)}
+	}
+	defer safeRoot.Close()
+
+	totalFiles := 0
+	var totalBytes int64
+
+	syncFile := func(srcRel string) error {
+		srcSlash := filepath.ToSlash(srcRel)
+		if isForbiddenGitRelPath(srcSlash) {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden git metadata file %q is blocked", srcSlash)}
+		}
+		srcInfo, err := safeRoot.Lstat(srcRel)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("stat synthetic git file %q: %v", srcSlash, err)}
+		}
+		if srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.Mode().IsRegular() {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("non-regular synthetic git file %q is blocked", srcSlash)}
+		}
+		if totalFiles+1 > maxSafeGitFiles {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git.fetch sync exceeds maximum file count (%d)", maxSafeGitFiles)}
+		}
+
+		dstRel := filepath.ToSlash(filepath.Join(".git", srcRel))
+		if err := gitRootMkdirAll(wsRoot, filepath.Dir(dstRel)); err != nil {
+			return err
+		}
+
+		dstInfo, lstatErr := wsRoot.Lstat(dstRel)
+		if lstatErr == nil {
+			if dstInfo.Mode()&os.ModeSymlink != 0 {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("destination symlink %q in .git is blocked", dstRel)}
+			}
+			if !dstInfo.Mode().IsRegular() {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("destination %q in .git is not a regular file", dstRel)}
+			}
+			// Immutable content-addressed git objects with matching size need not be rewritten.
+			if strings.HasPrefix(srcSlash, "objects/") && !strings.HasPrefix(srcSlash, "objects/info/") && dstInfo.Size() == srcInfo.Size() {
+				totalFiles++
+				return nil
+			}
+		} else if !errors.Is(lstatErr, os.ErrNotExist) {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("stat destination %q blocked: %v", dstRel, lstatErr)}
+		}
+
+		in, err := safeRoot.Open(srcRel)
+		if err != nil {
+			return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("open synthetic git file %q: %v", srcSlash, err)}
+		}
+		defer in.Close()
+		inStat, err := in.Stat()
+		if err != nil || !inStat.Mode().IsRegular() {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("non-regular synthetic git file %q is blocked", srcSlash)}
+		}
+
+		out, err := wsRoot.OpenFile(dstRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if errors.Is(err, os.ErrPermission) {
+			// Overwrite read-only (0444) existing regular git files cleanly after re-verifying non-symlink.
+			reInfo, reErr := wsRoot.Lstat(dstRel)
+			if reErr != nil || reInfo.Mode()&os.ModeSymlink != 0 || !reInfo.Mode().IsRegular() {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("destination %q in .git cannot be safely overwritten", dstRel)}
+			}
+			if rmErr := wsRoot.Remove(dstRel); rmErr != nil {
+				return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("remove read-only git file %q: %v", dstRel, rmErr)}
+			}
+			out, err = wsRoot.OpenFile(dstRel, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+		}
+		if err != nil {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open destination %q blocked: %v", dstRel, err)}
+		}
+		defer out.Close()
+
+		remaining := maxSafeGitBytes - totalBytes
+		if remaining < 0 {
+			remaining = 0
+		}
+		n, copyErr := io.Copy(out, io.LimitReader(in, remaining+1))
+		if copyErr != nil {
+			return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("sync %q: %v", dstRel, copyErr)}
+		}
+		if n > remaining {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git.fetch sync exceeds maximum allowed size (%d bytes)", maxSafeGitBytes)}
+		}
+		if err := out.Close(); err != nil {
+			return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("close synced git file %q: %v", dstRel, err)}
+		}
+		totalFiles++
+		totalBytes += n
+		return nil
+	}
+
+	var syncTree func(rel string, depth int) error
+	syncTree = func(rel string, depth int) error {
+		if depth > maxSafeGitDirDepth {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: "git.fetch sync directory depth exceeded"}
+		}
+		st, err := safeRoot.Lstat(rel)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("stat synthetic git dir %q: %v", rel, err)}
+		}
+		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("synthetic git path %q must be a real directory", rel)}
+		}
+		if err := gitRootMkdirAll(wsRoot, filepath.ToSlash(filepath.Join(".git", rel))); err != nil {
+			return err
+		}
+		dir, err := safeRoot.Open(rel)
+		if err != nil {
+			return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("open synthetic git dir %q: %v", rel, err)}
+		}
+		entries, readErr := dir.ReadDir(-1)
+		_ = dir.Close()
+		if readErr != nil {
+			return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("readdir synthetic git dir %q: %v", rel, readErr)}
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, entry := range entries {
+			childRel := filepath.ToSlash(filepath.Join(rel, entry.Name()))
+			if isForbiddenGitRelPath(childRel) {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden git metadata file %q is blocked", childRel)}
+			}
+			cInfo, err := safeRoot.Lstat(childRel)
+			if err != nil {
+				return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("stat synthetic git entry %q: %v", childRel, err)}
+			}
+			if cInfo.Mode()&os.ModeSymlink != 0 {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("symlink %q in synthetic gitdir is blocked", childRel)}
+			}
+			if cInfo.IsDir() {
+				if err := syncTree(childRel, depth+1); err != nil {
+					return err
+				}
+				continue
+			}
+			if !cInfo.Mode().IsRegular() {
+				continue
+			}
+			if err := syncFile(childRel); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	for _, dirName := range []string{"objects", "refs"} {
+		if err := syncTree(dirName, 0); err != nil {
+			return err
+		}
+	}
+	for _, fileName := range []string{"packed-refs", "FETCH_HEAD"} {
+		if err := syncFile(fileName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// prepareSafeGitDir reads workspace/.git via os.OpenRoot, strictly validates &
+// sanitizes .git/config against an explicit allowlist, and copies ONLY validated
+// non-symlink regular files from .git/{objects,refs,logs,info,HEAD,index,packed-refs,FETCH_HEAD}
+// into a host-owned temporary synthetic gitdir (rejecting any symlink anywhere
+// in the tree as well as .git/objects/info/alternates and http-alternates).
 //
 // Host `git` is then invoked with `--git-dir=<safeGitDir> --work-tree=<workspace>`,
-// completely eliminating `.git/config` TOCTOU races and parser bypasses.
+// eliminating .git/config TOCTOU races, alternates reads, and symlink escapes.
 func prepareSafeGitDir(workspace string) (string, map[string]*gitRemoteConfig, func(), error) {
 	absWS, err := filepath.EvalSymlinks(workspace)
 	if err != nil {
@@ -643,7 +1012,11 @@ func prepareSafeGitDir(workspace string) (string, map[string]*gitRemoteConfig, f
 		{name: "HEAD", expectDir: false},
 		{name: "index", expectDir: false},
 		{name: "packed-refs", expectDir: false},
+		{name: "FETCH_HEAD", expectDir: false},
 	}
+
+	totalFiles := 0
+	var totalBytes int64
 	for _, entry := range allowedEntries {
 		rel := filepath.Join(".git", entry.name)
 		est, err := root.Lstat(rel)
@@ -658,39 +1031,24 @@ func prepareSafeGitDir(workspace string) (string, map[string]*gitRemoteConfig, f
 			cleanup()
 			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("symlink .git/%s is blocked", entry.name)}
 		}
-		if entry.expectDir && !est.IsDir() {
-			cleanup()
-			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf(".git/%s must be a directory", entry.name)}
-		}
-		if !entry.expectDir && !est.Mode().IsRegular() {
-			cleanup()
-			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf(".git/%s must be a regular file", entry.name)}
-		}
-		target := filepath.Join(absWS, ".git", entry.name)
-		// Git's `is_git_directory()` treats a symlinked HEAD as a legacy symref rather than a
-		// regular file containing `ref: refs/heads/...`, causing `git diff` to fail with
-		// "Not a git repository". Copy small regular metadata files (HEAD) instead of symlinking.
-		if entry.name == "HEAD" {
-			hf, openErr := root.Open(rel)
-			if openErr != nil {
+		if entry.expectDir {
+			if !est.IsDir() {
 				cleanup()
-				return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open .git/HEAD: %v", openErr)}
+				return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf(".git/%s must be a directory", entry.name)}
 			}
-			headData, readErr := io.ReadAll(io.LimitReader(hf, 4096))
-			_ = hf.Close()
-			if readErr != nil {
+			if copyErr := copyGitTreeFromRoot(root, rel, filepath.Join(safeGitDir, entry.name), 0, &totalFiles, &totalBytes); copyErr != nil {
 				cleanup()
-				return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("read .git/HEAD: %v", readErr)}
-			}
-			if writeErr := os.WriteFile(filepath.Join(safeGitDir, "HEAD"), headData, 0o600); writeErr != nil {
-				cleanup()
-				return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("write synthetic HEAD: %v", writeErr)}
+				return "", nil, nil, copyErr
 			}
 			continue
 		}
-		if err := os.Symlink(target, filepath.Join(safeGitDir, entry.name)); err != nil {
+		if !est.Mode().IsRegular() {
 			cleanup()
-			return "", nil, nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("link .git/%s: %v", entry.name, err)}
+			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf(".git/%s must be a regular file", entry.name)}
+		}
+		if copyErr := copyRegularFileFromRoot(root, rel, filepath.Join(safeGitDir, entry.name), &totalFiles, &totalBytes); copyErr != nil {
+			cleanup()
+			return "", nil, nil, copyErr
 		}
 	}
 
@@ -1042,6 +1400,14 @@ func (b *Broker) validateRemoteURLs(
 		if parsed.User != nil {
 			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q URL must not embed userinfo credentials", remote)}
 		}
+		if strings.EqualFold(parsed.Scheme, "ssh") {
+			if p := parsed.Port(); p != "" && p != "22" {
+				return &capError{
+					code: protocol.ErrCodePolicyDenied,
+					msg:  fmt.Sprintf("git remote %q ssh:// port %q is blocked (only default port 22 allowed)", remote, p),
+				}
+			}
+		}
 		dec := b.engine.CheckDomain(env.SandboxID, env.SessionID, role, parsed.Host, method)
 		if !dec.Allowed {
 			code := protocol.ErrCodePolicyDenied
@@ -1106,21 +1472,44 @@ func readCurrentGitBranchSafely(workspace string) (string, error) {
 	return branch, nil
 }
 
+func remoteUsesHTTPS(remotes map[string]*gitRemoteConfig, remote string, includePush bool) bool {
+	rc := remotes[remote]
+	if rc == nil {
+		return false
+	}
+	for _, u := range rc.URLs {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(u)), "https://") {
+			return true
+		}
+	}
+	if includePush {
+		for _, u := range rc.PushURLs {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(u)), "https://") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (b *Broker) runGit(ctx context.Context, workspace string, readOnly bool, gitArgs ...string) (*GitCommandResult, error) {
 	safeGitDir, _, cleanup, err := prepareSafeGitDir(workspace)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
-	return b.runGitWithDir(ctx, workspace, safeGitDir, readOnly, gitArgs...)
+	return b.runGitWithDir(ctx, workspace, safeGitDir, readOnly, nil, gitArgs...)
 }
 
-func (b *Broker) runGitWithDir(ctx context.Context, workspace, safeGitDir string, readOnly bool, gitArgs ...string) (*GitCommandResult, error) {
-	fullArgs := make([]string, 0, len(gitHardenedPrefixArgs)+len(gitArgs)+6)
+func (b *Broker) runGitWithDir(ctx context.Context, workspace, safeGitDir string, readOnly bool, extraCfgArgs []string, gitArgs ...string) (*GitCommandResult, error) {
+	fullArgs := make([]string, 0, len(gitHardenedPrefixArgs)+len(extraCfgArgs)+len(gitArgs)+6)
 	fullArgs = append(fullArgs, "--git-dir="+safeGitDir, "--work-tree="+workspace)
 	fullArgs = append(fullArgs, gitHardenedPrefixArgs...)
 	if readOnly {
 		fullArgs = append(fullArgs, "-c", "core.sshCommand=/bin/false")
+	}
+	if len(extraCfgArgs) > 0 {
+		fullArgs = append(fullArgs, extraCfgArgs...)
 	}
 	fullArgs = append(fullArgs, gitArgs...)
 
@@ -1526,9 +1915,19 @@ func (b *Broker) handleGitFetch(ctx context.Context, env protocol.Envelope, role
 		gitArgs = append(gitArgs, ref)
 	}
 
-	res, err := b.runGitWithDir(ctx, ws, safeGitDir, false, gitArgs...)
+	var extraCfg []string
+	if proxyURL := b.ProxyURL(); proxyURL != "" && remoteUsesHTTPS(remotes, remote, false) {
+		extraCfg = append(extraCfg, "-c", "http.proxy="+proxyURL)
+	}
+
+	res, err := b.runGitWithDir(ctx, ws, safeGitDir, false, extraCfg, gitArgs...)
 	if err != nil {
 		return nil, err
+	}
+	if res.ExitCode == 0 {
+		if syncErr := syncSafeGitFetchBack(safeGitDir, ws); syncErr != nil {
+			return nil, syncErr
+		}
 	}
 	b.recordAudit(policy.AuditEvent{
 		SandboxID: env.SandboxID,
@@ -1603,7 +2002,12 @@ func (b *Broker) handleGitPush(ctx context.Context, env protocol.Envelope, role 
 	}
 	gitArgs = append(gitArgs, "--", remote, "refs/heads/"+branch)
 
-	res, err := b.runGitWithDir(ctx, ws, safeGitDir, false, gitArgs...)
+	var extraCfg []string
+	if proxyURL := b.ProxyURL(); proxyURL != "" && remoteUsesHTTPS(remotes, remote, true) {
+		extraCfg = append(extraCfg, "-c", "http.proxy="+proxyURL)
+	}
+
+	res, err := b.runGitWithDir(ctx, ws, safeGitDir, false, extraCfg, gitArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -2137,9 +2541,29 @@ func substituteURLSafely(vault *SecretVault, rules []policy.SecretRule, orig *ur
 
 // readAndDecodeResponseBody reads up to maxBytes from body, decompressing gzip
 // if a server ignored Accept-Encoding: identity (bounded to prevent zip bombs)
-// and rejecting opaque/unsupported encodings that could smuggle secrets past redaction.
-func readAndDecodeResponseBody(body io.Reader, contentEncoding string, maxBytes int64) ([]byte, bool, bool, error) {
-	ce := strings.ToLower(strings.TrimSpace(contentEncoding))
+// and rejecting multiple, stacked, or opaque/unsupported Content-Encoding headers
+// that could smuggle secrets past redaction.
+func readAndDecodeResponseBody(body io.Reader, contentEncodings []string, maxBytes int64) ([]byte, bool, bool, error) {
+	var tokens []string
+	for _, hdr := range contentEncodings {
+		for _, part := range strings.Split(hdr, ",") {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if tok != "" {
+				tokens = append(tokens, tok)
+			}
+		}
+	}
+	if len(tokens) > 1 {
+		return nil, false, false, &capError{
+			code: protocol.ErrCodePolicyDenied,
+			msg:  fmt.Sprintf("multiple Content-Encoding values (%q) blocked to guarantee secret redaction", strings.Join(tokens, ", ")),
+		}
+	}
+
+	ce := ""
+	if len(tokens) == 1 {
+		ce = tokens[0]
+	}
 	reader := body
 	strippedEncoding := false
 
@@ -2156,7 +2580,7 @@ func readAndDecodeResponseBody(body io.Reader, contentEncoding string, maxBytes 
 	default:
 		return nil, false, false, &capError{
 			code: protocol.ErrCodePolicyDenied,
-			msg:  fmt.Sprintf("unsupported upstream Content-Encoding %q blocked to guarantee secret redaction", contentEncoding),
+			msg:  fmt.Sprintf("unsupported upstream Content-Encoding %q blocked to guarantee secret redaction", ce),
 		}
 	}
 

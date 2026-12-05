@@ -73,6 +73,7 @@ pub mod nr {
     pub const SYS_SYSLOG: u32 = 103;
     pub const SYS_CAPSET: c_long = 126;
     pub const SYS_PERSONALITY: u32 = 135;
+    pub const SYS_MODIFY_LDT: u32 = 154;
     pub const SYS_PIVOT_ROOT: u32 = 155;
     pub const SYS_CHROOT: u32 = 161;
     pub const SYS_ACCT: u32 = 163;
@@ -112,6 +113,7 @@ pub mod nr {
     pub const SYS_CLONE3: u32 = 435;
     pub const SYS_PIDFD_GETFD: u32 = 438;
     pub const SYS_MOUNT_SETATTR: u32 = 442;
+    pub const SYS_QUOTACTL_FD: u32 = 443;
 
     pub const SYS_LANDLOCK_CREATE_RULESET: c_long = 444;
     pub const SYS_LANDLOCK_ADD_RULE: c_long = 445;
@@ -172,6 +174,7 @@ pub mod nr {
     pub const SYS_CLONE3: u32 = 435;
     pub const SYS_PIDFD_GETFD: u32 = 438;
     pub const SYS_MOUNT_SETATTR: u32 = 442;
+    pub const SYS_QUOTACTL_FD: u32 = 443;
 
     pub const SYS_LANDLOCK_CREATE_RULESET: c_long = 444;
     pub const SYS_LANDLOCK_ADD_RULE: c_long = 445;

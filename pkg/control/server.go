@@ -499,6 +499,15 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 		Sessions:       wire.Sessions,
 	}
 
+	if strings.TrimSpace(req.PolicyPath) != "" {
+		validPolPath, err := s.validateHTTPPolicyPath(req.PolicyPath)
+		if err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		req.PolicyPath = validPolPath
+	}
+
 	if err := parseFlexiblePolicyField(wire.Policy, &req.Policy, &req.PolicyRaw); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1361,6 +1370,61 @@ func (s *Server) validateHTTPUnixPluginPath(rawEndpoint string) error {
 		}
 	}
 	return fmt.Errorf("unix plugin socket %q must reside within daemon state_dir or plugin_dir", rawEndpoint)
+}
+
+func (s *Server) validateHTTPPolicyPath(rawPath string) (string, error) {
+	p := strings.TrimSpace(rawPath)
+	if p == "" || strings.ContainsRune(p, 0) {
+		return "", fmt.Errorf("policy_path %q is invalid", rawPath)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("policy_path %q must not contain path traversal", rawPath)
+		}
+	}
+	absPath, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("resolve policy_path %q: %w", rawPath, err)
+	}
+	resolvedPath, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return "", fmt.Errorf("policy_path %q cannot be resolved: %w", rawPath, err)
+	}
+	resolvedPath = filepath.Clean(resolvedPath)
+
+	f, err := os.Open(resolvedPath)
+	if err != nil {
+		return "", fmt.Errorf("open policy_path %q: %w", rawPath, err)
+	}
+	fi, statErr := f.Stat()
+	_ = f.Close()
+	if statErr != nil || !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("policy_path %q must be a regular file", rawPath)
+	}
+
+	cfg := s.orch.Config()
+	allowedDirs := []string{cfg.StateDir, "/etc/lockai"}
+	if wd, wdErr := os.Getwd(); wdErr == nil && wd != "" {
+		allowedDirs = append(allowedDirs, filepath.Join(wd, "configs"))
+	}
+	sep := string(os.PathSeparator)
+	for _, dir := range allowedDirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			continue
+		}
+		if canonDir, err := filepath.EvalSymlinks(absDir); err == nil {
+			absDir = canonDir
+		}
+		absDir = filepath.Clean(absDir)
+		if strings.HasPrefix(resolvedPath, absDir+sep) {
+			return resolvedPath, nil
+		}
+	}
+	return "", fmt.Errorf("policy_path %q must reside within daemon state_dir, configs, or /etc/lockai", rawPath)
 }
 
 func redactPluginManifest(m *requests.PluginManifest) *requests.PluginManifest {

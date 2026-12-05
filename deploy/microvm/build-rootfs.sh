@@ -110,7 +110,7 @@ if [[ -z "${LOCKSH_GUESTD_BIN}" ]]; then
     LOCKSH_GUESTD_BIN="${REPO_ROOT}/bin/locksh-guestd"
   elif command -v cargo >/dev/null 2>&1 && [[ -d "${REPO_ROOT}/rust/locksh-guestd" ]]; then
     log "Building Rust locksh-guestd binary..."
-    (cd "${REPO_ROOT}/rust/locksh-guestd" && cargo build --release)
+    (cd "${REPO_ROOT}/rust/locksh-guestd" && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release)
     LOCKSH_GUESTD_BIN="${REPO_ROOT}/rust/locksh-guestd/target/release/locksh-guestd"
   else
     die "Pass --guestd /path/to/locksh-guestd (or build ./rust/locksh-guestd into ./bin/locksh-guestd)."
@@ -124,7 +124,7 @@ if [[ -z "${LOCKSH_SHIM_BIN}" ]]; then
     LOCKSH_SHIM_BIN="${REPO_ROOT}/bin/locksh-shim"
   elif command -v cargo >/dev/null 2>&1 && [[ -d "${REPO_ROOT}/rust/locksh-shim" ]]; then
     log "Building Rust locksh-shim binary..."
-    (cd "${REPO_ROOT}/rust/locksh-shim" && cargo build --release)
+    (cd "${REPO_ROOT}/rust/locksh-shim" && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release)
     LOCKSH_SHIM_BIN="${REPO_ROOT}/rust/locksh-shim/target/release/locksh-shim"
   else
     die "Pass --shim /path/to/locksh-shim (or build ./rust/locksh-shim into ./bin/locksh-shim)."
@@ -224,14 +224,14 @@ set -eu
 
 export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-# Mount kernel pseudo-filesystems
-mount -t proc proc /proc 2>/dev/null || true
-mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+# Mount kernel pseudo-filesystems with nosuid/nodev/noexec hardening
+mount -t proc -o nosuid,nodev,noexec proc /proc 2>/dev/null || true
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys 2>/dev/null || true
+mount -t devtmpfs -o nosuid,noexec devtmpfs /dev 2>/dev/null || true
 mkdir -p /dev/pts /dev/shm /tmp /run /workspace
-mount -t devpts devpts /dev/pts 2>/dev/null || true
-mount -t tmpfs -o mode=1777,size=64M tmpfs /tmp 2>/dev/null || true
-mount -t tmpfs -o mode=0755,size=16M tmpfs /run 2>/dev/null || true
+mount -t devpts -o nosuid,noexec devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs -o nosuid,nodev,noexec,mode=1777,size=64M tmpfs /tmp 2>/dev/null || true
+mount -t tmpfs -o nosuid,nodev,noexec,mode=0755,size=16M tmpfs /run 2>/dev/null || true
 
 hostname lockai-microvm 2>/dev/null || true
 

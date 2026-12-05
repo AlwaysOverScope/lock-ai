@@ -736,12 +736,18 @@ func TestEgressProxyPolicySecretInjectionAndRedaction(t *testing.T) {
 		t.Fatalf("raw secret leaked in proxy response header: %s", resp.Header.Get("X-Leaked"))
 	}
 
-	// 4. CONNECT tunnel to allowlisted 127.0.0.1 succeeds!
+	// 4. CONNECT tunnel to allowlisted 127.0.0.1 succeeds when its port is explicitly in AllowedConnectPorts!
 	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer echoLn.Close()
+	echoPort := echoLn.Addr().(*net.TCPAddr).Port
+	polWithPort := eng.Snapshot()
+	polWithPort.Network.AllowedConnectPorts = []int{443, echoPort}
+	if _, err := eng.UpdatePolicy(polWithPort, "test", true); err != nil {
+		t.Fatalf("UpdatePolicy(AllowedConnectPorts): %v", err)
+	}
 	go func() {
 		c, err := echoLn.Accept()
 		if err != nil {

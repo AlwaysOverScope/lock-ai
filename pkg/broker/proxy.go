@@ -165,6 +165,18 @@ func (p *EgressProxy) Addr() string {
 	return p.listeners[0].Addr().String()
 }
 
+// TCPAddr returns the bound address of the first active TCP listener, or "" if none.
+func (p *EgressProxy) TCPAddr() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, ln := range p.listeners {
+		if _, ok := ln.Addr().(*net.TCPAddr); ok {
+			return ln.Addr().String()
+		}
+	}
+	return ""
+}
+
 // Close gracefully stops the proxy, closes all listeners and active hijacked
 // CONNECT tunnels, and removes any Unix socket files created by StartUnix.
 func (p *EgressProxy) Close() error {
@@ -288,8 +300,8 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Restrict CONNECT tunnels to policy-allowed ports (defaulting to [443] when unset);
-	// permit non-listed ports ONLY for explicitly allowlisted literal loopback (127.0.0.1 / ::1) test endpoints.
+	// Restrict CONNECT tunnels strictly to policy-allowed ports (defaulting to [443]
+	// when unset), including on loopback targets (127.0.0.1 / ::1).
 	allowedPorts := p.engine.Snapshot().Network.AllowedConnectPorts
 	if len(allowedPorts) == 0 {
 		allowedPorts = []int{443}
@@ -301,7 +313,7 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	if !portAllowed && host != "127.0.0.1" && host != "::1" {
+	if !portAllowed {
 		p.recordAudit(policy.AuditEvent{
 			SandboxID: sandboxID,
 			SessionID: sessionID,
@@ -605,7 +617,13 @@ func (p *EgressProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 
 	maxBytes := maxBodyBytesForDomain(p.engine.Snapshot(), sessionID, role, targetURL.Host, r.Method)
-	respBody, _, _, readErr := readAndDecodeResponseBody(resp.Body, resp.Header.Get("Content-Encoding"), maxBytes)
+	readLimit := maxBytes
+	if p.secrets != nil {
+		if extra := int64(p.secrets.MaxSecretLen()); extra > 0 {
+			readLimit += extra
+		}
+	}
+	respBody, _, _, readErr := readAndDecodeResponseBody(resp.Body, resp.Header.Values("Content-Encoding"), readLimit)
 	if readErr != nil {
 		var ce *capError
 		if errors.As(readErr, &ce) && ce.code == protocol.ErrCodePolicyDenied {
@@ -619,8 +637,10 @@ func (p *EgressProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	outHeaders := make(http.Header, len(resp.Header))
 	copyHeadersExcludingHopByHop(outHeaders, resp.Header)
 	if p.secrets != nil {
-		respBody = p.secrets.Redact(respBody)
+		respBody, _ = p.secrets.RedactAndTruncate(respBody, maxBytes)
 		p.secrets.RedactHeaders(outHeaders)
+	} else if int64(len(respBody)) > maxBytes {
+		respBody = respBody[:maxBytes]
 	}
 	outHeaders.Del("Content-Encoding")
 	outHeaders.Set("Content-Length", strconv.Itoa(len(respBody)))

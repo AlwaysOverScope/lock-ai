@@ -6,7 +6,7 @@ use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::ptr;
 
 use crate::init;
@@ -93,6 +93,63 @@ pub fn is_executable(path: &Path) -> bool {
     unsafe { access(c_path.as_ptr(), X_OK) == 0 }
 }
 
+/// Returns `true` for dynamic-linker, glibc, or shell injection environment variables
+/// that must never be passed into sandboxed child processes.
+pub fn is_dangerous_env_entry(key: &str, value: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.contains('=') || trimmed.contains('\0') {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("LD_") {
+        return true;
+    }
+    if matches!(
+        upper.as_str(),
+        "GCONV_PATH"
+            | "LOCPATH"
+            | "NLSPATH"
+            | "HOSTALIASES"
+            | "MALLOC_TRACE"
+            | "RESOLV_HOST_CONF"
+            | "GETCONF_DIR"
+            | "GLIBC_TUNABLES"
+            | "LOCALDOMAIN"
+            | "RES_OPTIONS"
+            | "NIS_PATH"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "SHELLOPTS"
+            | "PS4"
+            | "CDPATH"
+            | "GLOBIGNORE"
+    ) {
+        return true;
+    }
+    if upper == "TMPDIR" {
+        return !is_safe_confined_path(value);
+    }
+    false
+}
+
+/// Returns `true` only if `dir` is an absolute path with no `..` traversal components
+/// pointing inside `/workspace` or `/tmp` (resolving symlinks when the path exists).
+pub fn is_safe_confined_path(dir: &str) -> bool {
+    if !dir.starts_with('/') {
+        return false;
+    }
+    let path = Path::new(dir);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    let check_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    check_path == Path::new("/workspace")
+        || check_path.starts_with("/workspace/")
+        || check_path == Path::new("/tmp")
+        || check_path.starts_with("/tmp/")
+}
+
 /// Builds the final argv list, wrapping with `locksh-shim` when `req.use_shim` is true.
 /// Fails closed with `ErrorKind::NotFound` if `req.use_shim` is true and `shim_path` is missing
 /// or not executable (never silently falls back to unshimmed execution).
@@ -118,7 +175,7 @@ pub fn build_exec_argv(
             "--deny-net".to_string(),
             "--allow-vsock".to_string(),
         ];
-        if req.use_landlock {
+        if req.use_landlock || req.read_only_workspace {
             argv.push("--landlock".to_string());
             for ro in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"] {
                 argv.push("--ro-if-exists".to_string());
@@ -126,12 +183,37 @@ pub fn build_exec_argv(
             }
             argv.push("--rw".to_string());
             argv.push("/tmp".to_string());
-            argv.push("--rw".to_string());
-            argv.push("/dev".to_string());
-            if let Some(dir) = effective_cwd {
-                if Path::new(dir).exists() {
+            for dev_path in [
+                "/dev/null",
+                "/dev/zero",
+                "/dev/urandom",
+                "/dev/tty",
+                "/dev/pts",
+            ] {
+                if Path::new(dev_path).exists() {
                     argv.push("--rw".to_string());
-                    argv.push(dir.to_string());
+                    argv.push(dev_path.to_string());
+                }
+            }
+            if Path::new("/workspace").exists() {
+                argv.push(if req.read_only_workspace {
+                    "--ro".to_string()
+                } else {
+                    "--rw".to_string()
+                });
+                argv.push("/workspace".to_string());
+            }
+            if let Some(dir) = effective_cwd {
+                if is_safe_confined_path(dir) && Path::new(dir).exists() {
+                    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
+                    let in_workspace =
+                        canon == Path::new("/workspace") || canon.starts_with("/workspace/");
+                    if in_workspace && req.read_only_workspace {
+                        argv.push("--ro".to_string());
+                    } else {
+                        argv.push("--rw".to_string());
+                    }
+                    argv.push(canon.to_string_lossy().into_owned());
                 }
             }
         }
@@ -264,7 +346,9 @@ impl PtyChild {
 
         let argv_strings = build_exec_argv(req, shim_path, effective_cwd.as_deref())?;
 
-        let mut env_map: BTreeMap<String, String> = env::vars().collect();
+        let mut env_map: BTreeMap<String, String> = env::vars()
+            .filter(|(k, v)| !is_dangerous_env_entry(k, v))
+            .collect();
         env_map
             .entry("PATH".to_string())
             .or_insert_with(|| "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string());
@@ -272,6 +356,9 @@ impl PtyChild {
             .entry("TERM".to_string())
             .or_insert_with(|| "xterm-256color".to_string());
         for (k, v) in &req.env {
+            if is_dangerous_env_entry(k, v) {
+                continue;
+            }
             env_map.insert(k.clone(), v.clone());
         }
 
@@ -631,5 +718,64 @@ mod tests {
         };
         let argv = build_exec_argv(&req, Path::new("/bin/sh"), None).unwrap();
         assert_eq!(argv, vec!["/bin/sh"]);
+    }
+
+    #[test]
+    fn test_build_exec_argv_landlock_narrows_dev_and_rejects_unconfined_cwd() {
+        let req = ExecRequest {
+            cmd: vec!["/bin/sh".into()],
+            use_shim: true,
+            use_landlock: true,
+            read_only_workspace: true,
+            ..Default::default()
+        };
+        let argv = build_exec_argv(&req, Path::new("/bin/sh"), Some("/etc")).unwrap();
+        assert!(argv.contains(&"--landlock".to_string()));
+        assert!(
+            !argv.windows(2).any(|w| w == ["--rw", "/dev"]),
+            "blanket --rw /dev must not be granted: {:?}",
+            argv
+        );
+        assert!(
+            !argv.windows(2).any(|w| w == ["--rw", "/etc"]),
+            "unconfined cwd /etc must not receive --rw: {:?}",
+            argv
+        );
+        assert!(argv.windows(2).any(|w| w == ["--rw", "/dev/null"]));
+        assert!(
+            !argv.windows(2).any(|w| w == ["--rw", "/workspace"]),
+            "read_only_workspace must not grant --rw /workspace: {:?}",
+            argv
+        );
+    }
+
+    #[test]
+    fn test_dangerous_env_entries_filtered() {
+        for (k, v) in [
+            ("LD_PRELOAD", "/workspace/evil.so"),
+            ("LD_LIBRARY_PATH", "/workspace"),
+            ("ld_audit", "/tmp/x.so"),
+            ("GCONV_PATH", "/tmp"),
+            ("LOCPATH", "/tmp"),
+            ("NLSPATH", "/tmp"),
+            ("HOSTALIASES", "/tmp/hosts"),
+            ("MALLOC_TRACE", "/tmp/trace"),
+            ("RESOLV_HOST_CONF", "/tmp/host.conf"),
+            ("IFS", "x"),
+            ("ENV", "/tmp/rc"),
+            ("BASH_ENV", "/tmp/rc"),
+            ("TMPDIR", "/etc"),
+            ("TMPDIR", "/workspace/../etc"),
+        ] {
+            assert!(
+                is_dangerous_env_entry(k, v),
+                "expected {}={} to be rejected",
+                k,
+                v
+            );
+        }
+        assert!(!is_dangerous_env_entry("TMPDIR", "/tmp"));
+        assert!(!is_dangerous_env_entry("TMPDIR", "/workspace/tmp"));
+        assert!(!is_dangerous_env_entry("TERM", "xterm-256color"));
     }
 }
