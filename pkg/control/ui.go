@@ -756,7 +756,7 @@ const uiHTML = `<!DOCTYPE html>
   }
 
   async function exchangeAuthSession(tok) {
-    var headers = {};
+    var headers = { 'X-LockAI-CSRF': '1' };
     if (tok) headers['Authorization'] = 'Bearer ' + tok;
     var res = await fetch('/api/auth/session', {
       method: 'POST',
@@ -807,7 +807,7 @@ const uiHTML = `<!DOCTYPE html>
 
   async function lockAuthSession() {
     try {
-      var headers = {};
+      var headers = { 'X-LockAI-CSRF': '1' };
       if (state.apiToken) headers['Authorization'] = 'Bearer ' + state.apiToken;
       await fetch('/api/auth/session', { method: 'DELETE', headers: headers, credentials: 'same-origin' });
     } catch (e) {}
@@ -849,6 +849,9 @@ const uiHTML = `<!DOCTYPE html>
 
   async function apiFetch(method, path, body) {
     var opts = { method: method, headers: {}, credentials: 'same-origin' };
+    if (method && method.toUpperCase() !== 'GET' && method.toUpperCase() !== 'HEAD') {
+      opts.headers['X-LockAI-CSRF'] = '1';
+    }
     if (state.apiToken) {
       opts.headers['Authorization'] = 'Bearer ' + state.apiToken;
     }

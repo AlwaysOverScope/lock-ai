@@ -844,3 +844,54 @@ func TestAdversarialProverFindings(t *testing.T) {
 		})
 	}
 }
+
+func TestSecurityWildcardNeverMatchesLiteralIPAndPrivateIPGating(t *testing.T) {
+	// 1. Wildcard patterns must NEVER match literal IP addresses.
+	for _, tc := range [][2]string{
+		{"*", "127.0.0.1"},
+		{"*", "10.0.0.1"},
+		{"*", "8.8.8.8"},
+		{"*", "::1"},
+		{"*.1", "127.0.0.1"},
+		{"*.0.0.1", "127.0.0.1"},
+	} {
+		if MatchDomain(tc[0], tc[1]) {
+			t.Fatalf("MatchDomain(%q, %q) must be false (literal IPs never match wildcards)", tc[0], tc[1])
+		}
+	}
+	// Exact IP rules still match (including canonical IPv4-mapped IPv6 comparison).
+	if !MatchDomain("127.0.0.1", "127.0.0.1") {
+		t.Fatalf("exact literal IP match 127.0.0.1 must succeed")
+	}
+	if !MatchDomain("169.254.169.254", "::ffff:169.254.169.254") {
+		t.Fatalf("IPv4-mapped IPv6 metadata address must match IPv4 deny rule")
+	}
+
+	// 2. DirectInternet=true with AllowPrivateIPs=false blocks private/loopback literal IPs
+	// unless explicitly listed as an exact literal-IP rule.
+	p := DefaultPolicy()
+	p.Network.DirectInternet = true
+	p.Network.AllowPrivateIPs = false
+	p.Network.AllowDomains = []DomainRule{
+		{Domain: "*"},
+		{Domain: "127.0.0.1"},
+	}
+	eng := NewEngine(p, nil)
+
+	if dec := eng.CheckDomain("sb1", "s1", "coder", "127.0.0.1", "GET"); !dec.Allowed {
+		t.Fatalf("expected explicit exact 127.0.0.1 rule to remain allowed, got %+v", dec)
+	}
+	for _, priv := range []string{"10.0.0.5", "192.168.1.1", "172.16.0.1", "::1", "::ffff:10.0.0.5"} {
+		if dec := eng.CheckDomain("sb1", "s1", "coder", priv, "GET"); dec.Allowed {
+			t.Fatalf("expected private/loopback IP %q blocked when AllowPrivateIPs=false, got %+v", priv, dec)
+		}
+	}
+
+	// 3. Setting AllowPrivateIPs=true permits private IPs under DirectInternet=true.
+	p2 := p.Clone()
+	p2.Network.AllowPrivateIPs = true
+	eng2 := NewEngine(p2, nil)
+	if dec := eng2.CheckDomain("sb1", "s1", "coder", "10.0.0.5", "GET"); !dec.Allowed {
+		t.Fatalf("expected 10.0.0.5 allowed when DirectInternet=true and AllowPrivateIPs=true, got %+v", dec)
+	}
+}

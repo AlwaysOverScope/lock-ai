@@ -95,6 +95,12 @@ write_files:
           oif "lo" accept
           ct state established,related accept
 
+          # Explicitly block access to cloud metadata & Proxmox link-local addresses
+          # BEFORE any port 80/443 accept rules so metadata endpoints are always unreachable.
+          ip daddr 169.254.0.0/16 reject
+          ip daddr 100.100.100.200/32 reject
+          ip6 daddr { fe80::/10, fd00:ec2::254/128 } reject
+
           # Allow DHCP & DNS from host
           udp dport { 53, 67, 68, 123 } accept
           tcp dport 53 accept
@@ -103,9 +109,6 @@ write_files:
           # Domain-level allowlisting & secret masking are enforced inside the lock-ai broker.
           meta skuid "lockai" tcp dport { 80, 443 } accept
           meta skuid "root" tcp dport { 80, 443 } accept
-
-          # Explicitly block access to cloud metadata & Proxmox link-local addresses
-          ip daddr 169.254.0.0/16 reject
         }
       }
 

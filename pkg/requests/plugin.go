@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -54,13 +55,135 @@ func NewPluginRegistry() *PluginRegistry {
 	}
 }
 
+var (
+	pluginPrefixCGNAT       = netip.MustParsePrefix("100.64.0.0/10")
+	pluginPrefixThisNet     = netip.MustParsePrefix("0.0.0.0/8")
+	pluginPrefixBroadcast   = netip.MustParsePrefix("255.255.255.255/32")
+	pluginPrefixAWSIPv6IMDS = netip.MustParsePrefix("fd00:ec2::254/128")
+	pluginPrefixAlibabaIMDS = netip.MustParsePrefix("100.100.100.200/32")
+
+	// pluginLookupIPAddr resolves a hostname to IPs; overridable in tests.
+	pluginLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return net.DefaultResolver.LookupIPAddr(ctx, host)
+	}
+)
+
+func isPluginAlwaysBlockedIP(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return true
+	}
+	ip = ip.Unmap()
+	if ip.IsUnspecified() ||
+		ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if ip.Is4() {
+		if pluginPrefixThisNet.Contains(ip) || pluginPrefixBroadcast.Contains(ip) || pluginPrefixAlibabaIMDS.Contains(ip) {
+			return true
+		}
+	}
+	if ip.Is6() {
+		if pluginPrefixAWSIPv6IMDS.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPluginPrivateOrLoopbackIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return true
+	}
+	ip = ip.Unmap()
+	if ip.IsLoopback() || ip.IsPrivate() {
+		return true
+	}
+	if ip.Is4() && pluginPrefixCGNAT.Contains(ip) {
+		return true
+	}
+	return false
+}
+
+// pluginSafeDialContext blocks cloud metadata/link-local IPs unconditionally and
+// blocks DNS names resolving to private/loopback IPs (anti-SSRF / anti-DNS-rebinding),
+// while permitting explicit literal 127.0.0.1/::1 (e.g. local plugin sidecars / httptest).
+func pluginSafeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid plugin dial address %q: %w", addr, err)
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return nil, errors.New("plugin SSRF guard: empty destination host blocked")
+	}
+
+	if reqIP, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if reqIP.Zone() != "" {
+			return nil, fmt.Errorf("plugin SSRF guard: scoped IP %q blocked", host)
+		}
+		unmapped := reqIP.Unmap()
+		if isPluginAlwaysBlockedIP(unmapped) {
+			return nil, fmt.Errorf("plugin SSRF guard: destination IP %s is blocked", unmapped)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(unmapped.String(), port))
+	}
+
+	ips, err := pluginLookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve plugin host %q: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("resolve plugin host %q: no IP addresses returned", host)
+	}
+
+	validated := make([]netip.Addr, 0, len(ips))
+	for _, ipAddr := range ips {
+		ip, ok := netip.AddrFromSlice(ipAddr.IP)
+		if !ok {
+			return nil, fmt.Errorf("plugin SSRF guard: host %q resolved to invalid IP %v", host, ipAddr.IP)
+		}
+		if ipAddr.Zone != "" {
+			return nil, fmt.Errorf("plugin SSRF guard: host %q resolved to scoped IP %s", host, ipAddr.String())
+		}
+		unmapped := ip.Unmap()
+		if isPluginAlwaysBlockedIP(unmapped) {
+			return nil, fmt.Errorf("plugin SSRF guard: host %q resolved to forbidden IP %s", host, unmapped)
+		}
+		if isPluginPrivateOrLoopbackIP(unmapped) {
+			return nil, fmt.Errorf("plugin SSRF guard: host %q resolved to private/loopback IP %s", host, unmapped)
+		}
+		validated = append(validated, unmapped)
+	}
+
+	var lastErr error
+	for _, ip := range validated {
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no reachable validated plugin IPs")
+	}
+	return nil, lastErr
+}
+
 func newPluginHTTPClient(transport *http.Transport) *http.Client {
 	if transport == nil {
 		transport = &http.Transport{
-			DialContext: (&net.Dialer{
-				Timeout:   10 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
+			Proxy:                 nil,
+			DialContext:           pluginSafeDialContext,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 30 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
@@ -75,6 +198,39 @@ func newPluginHTTPClient(transport *http.Transport) *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+func validateUnixSocketEndpoint(raw string) (string, error) {
+	ep := strings.TrimSpace(raw)
+	if ep == "" {
+		return "", errors.New("unix plugin endpoint cannot be empty")
+	}
+	if strings.HasPrefix(ep, "@") {
+		return "", fmt.Errorf("unix plugin endpoint %q must not use abstract socket namespace", raw)
+	}
+	if strings.ContainsRune(ep, 0) {
+		return "", fmt.Errorf("unix plugin endpoint %q contains NUL byte", raw)
+	}
+	if !filepath.IsAbs(ep) {
+		return "", fmt.Errorf("unix plugin endpoint %q must be an absolute path", raw)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(ep), "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("unix plugin endpoint %q must not contain path traversal", raw)
+		}
+	}
+	cleaned := filepath.Clean(ep)
+	st, err := os.Lstat(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("unix plugin endpoint %q stat failed: %w", cleaned, err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("unix plugin endpoint %q must not be a symlink", cleaned)
+	}
+	if st.Mode()&os.ModeSocket == 0 {
+		return "", fmt.Errorf("unix plugin endpoint %q is not a Unix domain socket", cleaned)
+	}
+	return cleaned, nil
 }
 
 func validateAndNormalizeManifest(m PluginManifest) (*PluginManifest, error) {
@@ -107,6 +263,13 @@ func validateAndNormalizeManifest(m PluginManifest) (*PluginManifest, error) {
 			return nil, fmt.Errorf("http plugin %q has invalid endpoint url", cp.ID)
 		}
 	}
+	if cp.Kind == PluginKindUnix {
+		cleanedSock, err := validateUnixSocketEndpoint(cp.Endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("unix plugin %q: %w", cp.ID, err)
+		}
+		cp.Endpoint = cleanedSock
+	}
 	if cp.TimeoutMs <= 0 {
 		cp.TimeoutMs = int(defaultPluginTimeout / time.Millisecond)
 	}
@@ -127,11 +290,11 @@ func (r *PluginRegistry) Register(m PluginManifest) (*PluginManifest, error) {
 }
 
 // registerDynamic handles dynamic plugin registration requested by a trusted
-// plugin response. It forbids PluginKindExec, prevents privilege escalation via
-// AllowDynamicRegister, and never overwrites an existing plugin ID or tool.
+// plugin response. It forbids PluginKindExec and PluginKindUnix, prevents privilege
+// escalation via AllowDynamicRegister, and never overwrites an existing plugin ID or tool.
 func (r *PluginRegistry) registerDynamic(m PluginManifest) (*PluginManifest, error) {
-	if m.Kind == PluginKindExec {
-		return nil, errors.New("dynamic registration of exec plugins is forbidden")
+	if m.Kind == PluginKindExec || m.Kind == PluginKindUnix {
+		return nil, fmt.Errorf("dynamic registration of %s plugins is forbidden", m.Kind)
 	}
 	cp, err := validateAndNormalizeManifest(m)
 	if err != nil {
@@ -579,10 +742,14 @@ func (r *PluginRegistry) doHTTPPost(ctx context.Context, client *http.Client, ur
 }
 
 func (r *PluginRegistry) doUnixPost(ctx context.Context, socketPath, endpointPath, authToken string, body []byte) ([]byte, error) {
+	validSock, err := validateUnixSocketEndpoint(socketPath)
+	if err != nil {
+		return nil, err
+	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	transport := &http.Transport{
 		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(dialCtx, "unix", socketPath)
+			return dialer.DialContext(dialCtx, "unix", validSock)
 		},
 		ResponseHeaderTimeout: 30 * time.Second,
 	}

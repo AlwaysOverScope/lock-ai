@@ -941,3 +941,40 @@ func TestBwrapBuildArgsResourceLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestBwrapReadOnlyWorkspaceArg(t *testing.T) {
+	drv := NewBwrapDriver()
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	fakeShim := filepath.Join(tmp, "locksh-shim")
+	_ = os.WriteFile(fakeShim, []byte("#!/bin/sh\n"), 0o755)
+	info := &SandboxInfo{ID: "sb-ro", WorkspaceDir: ws}
+	spec := SandboxSpec{
+		ID:          "sb-ro",
+		StateDir:    tmp,
+		ShimBinary:  fakeShim,
+		UseLandlock: true,
+	}
+
+	roArgs := strings.Join(drv.BuildArgs(info, spec, CommandSpec{
+		Args:              []string{"/bin/true"},
+		ReadOnlyWorkspace: true,
+	}), " ")
+	if !strings.Contains(roArgs, "--ro-bind "+ws+" /workspace") {
+		t.Fatalf("expected --ro-bind for ReadOnlyWorkspace=true, got: %s", roArgs)
+	}
+	if !strings.Contains(roArgs, "--ro /workspace") {
+		t.Fatalf("expected Landlock --ro /workspace for ReadOnlyWorkspace=true, got: %s", roArgs)
+	}
+
+	rwArgs := strings.Join(drv.BuildArgs(info, spec, CommandSpec{
+		Args:              []string{"/bin/true"},
+		ReadOnlyWorkspace: false,
+	}), " ")
+	if !strings.Contains(rwArgs, "--bind "+ws+" /workspace") {
+		t.Fatalf("expected --bind for ReadOnlyWorkspace=false, got: %s", rwArgs)
+	}
+	if !strings.Contains(rwArgs, "--rw /workspace") {
+		t.Fatalf("expected Landlock --rw /workspace for ReadOnlyWorkspace=false, got: %s", rwArgs)
+	}
+}

@@ -39,12 +39,52 @@ const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
 const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
 // ABI v3
 const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+// ABI v4 network access rights
+const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
 // ABI v5
 const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
+// ABI v6 IPC scope restrictions
+const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
 
 #[repr(C)]
 struct LandlockRulesetAttr {
     handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
+
+/// Returns the exact ABI-compatible size of `LandlockRulesetAttr` to pass to
+/// `SYS_landlock_create_ruleset`: 8 bytes for ABI 1..=3, 16 bytes for ABI 4..=5,
+/// and 24 bytes for ABI >= 6.
+pub fn ruleset_attr_size_for_abi(abi: i32) -> usize {
+    if abi >= 6 {
+        24
+    } else if abi >= 4 {
+        16
+    } else {
+        8
+    }
+}
+
+/// Builds a `LandlockRulesetAttr` populated according to kernel ABI and `deny_net`.
+fn build_ruleset_attr(abi: i32, deny_net: bool) -> LandlockRulesetAttr {
+    let handled_access_net = if abi >= 4 && deny_net {
+        LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
+    } else {
+        0
+    };
+    let scoped = if abi >= 6 {
+        LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL
+    } else {
+        0
+    };
+    LandlockRulesetAttr {
+        handled_access_fs: handled_access_for_abi(abi),
+        handled_access_net,
+        scoped,
+    }
 }
 
 #[repr(C, packed)]
@@ -200,6 +240,7 @@ pub fn apply(
     ro_optional_paths: &[PathBuf],
     rw_paths: &[PathBuf],
     strict: bool,
+    deny_net: bool,
 ) -> Result<(), String> {
     let abi = probe_abi();
     if abi <= 0 {
@@ -215,15 +256,15 @@ pub fn apply(
         return Ok(());
     }
 
-    let attr = LandlockRulesetAttr {
-        handled_access_fs: handled_access_for_abi(abi),
-    };
+    let attr = build_ruleset_attr(abi, deny_net);
+    let attr_size = ruleset_attr_size_for_abi(abi);
+    debug_assert!(attr_size <= size_of::<LandlockRulesetAttr>());
 
     let raw_fd = unsafe {
         syscall(
             nr::SYS_LANDLOCK_CREATE_RULESET,
             &attr as *const LandlockRulesetAttr,
-            size_of::<LandlockRulesetAttr>(),
+            attr_size,
             0u32,
         )
     };
@@ -263,8 +304,36 @@ mod tests {
 
     #[test]
     fn test_struct_abi_sizes() {
-        assert_eq!(size_of::<LandlockRulesetAttr>(), 8);
+        assert_eq!(size_of::<LandlockRulesetAttr>(), 24);
         assert_eq!(size_of::<LandlockPathBeneathAttr>(), 12);
+        assert_eq!(ruleset_attr_size_for_abi(1), 8);
+        assert_eq!(ruleset_attr_size_for_abi(3), 8);
+        assert_eq!(ruleset_attr_size_for_abi(4), 16);
+        assert_eq!(ruleset_attr_size_for_abi(5), 16);
+        assert_eq!(ruleset_attr_size_for_abi(6), 24);
+        assert_eq!(ruleset_attr_size_for_abi(7), 24);
+    }
+
+    #[test]
+    fn test_ruleset_attr_net_and_scope_by_abi() {
+        let a3 = build_ruleset_attr(3, true);
+        assert_eq!(a3.handled_access_net, 0);
+        assert_eq!(a3.scoped, 0);
+
+        let a4_net = build_ruleset_attr(4, true);
+        assert_eq!(a4_net.handled_access_net, 0x3);
+        assert_eq!(a4_net.scoped, 0);
+
+        let a4_nonet = build_ruleset_attr(4, false);
+        assert_eq!(a4_nonet.handled_access_net, 0);
+        assert_eq!(a4_nonet.scoped, 0);
+
+        let a6 = build_ruleset_attr(6, true);
+        assert_eq!(a6.handled_access_net, 0x3);
+        assert_eq!(
+            a6.scoped,
+            LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL
+        );
     }
 
     #[test]

@@ -75,13 +75,14 @@ type SandboxInfo struct {
 
 // CommandSpec describes an agent or shell command to execute inside an existing sandbox.
 type CommandSpec struct {
-	Args         []string          `json:"args"`
-	WorkDir      string            `json:"work_dir,omitempty"`
-	Env          map[string]string `json:"env,omitempty"`
-	SessionID    string            `json:"session_id,omitempty"`
-	AgentName    string            `json:"agent_name,omitempty"`
-	Role         string            `json:"role,omitempty"`
-	SessionToken string            `json:"-"` // Per-session cryptographic broker auth token; never serialize to JSON
+	Args              []string          `json:"args"`
+	WorkDir           string            `json:"work_dir,omitempty"`
+	Env               map[string]string `json:"env,omitempty"`
+	SessionID         string            `json:"session_id,omitempty"`
+	AgentName         string            `json:"agent_name,omitempty"`
+	Role              string            `json:"role,omitempty"`
+	SessionToken      string            `json:"-"` // Per-session cryptographic broker auth token; never serialize to JSON
+	ReadOnlyWorkspace bool              `json:"read_only_workspace,omitempty"`
 }
 
 // Driver abstracts the underlying isolation mechanism (Bubblewrap, Firecracker, QEMU).

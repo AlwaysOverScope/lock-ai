@@ -18,6 +18,7 @@ const O_CLOEXEC: c_int = 0o2000000;
 
 const X_OK: c_int = 1;
 
+const EPERM: i32 = 1;
 const EINTR: i32 = 4;
 const EIO: i32 = 5;
 const ENOENT: i32 = 2;
@@ -40,6 +41,9 @@ const TIOCSPTLCK: c_ulong = 0x4004_5431;
 
 /// Default path to `locksh-shim` inside MicroVMs.
 pub const DEFAULT_SHIM_PATH: &str = "/usr/local/bin/locksh-shim";
+/// Default unprivileged UID/GID to drop to when `locksh-guestd` runs as root inside a MicroVM.
+pub const DEFAULT_UNPRIV_UID: u32 = 1000;
+pub const DEFAULT_UNPRIV_GID: u32 = 1000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +73,12 @@ extern "C" {
     fn signal(sig: c_int, handler: usize) -> usize;
     fn pipe2(pipefd: *mut c_int, flags: c_int) -> c_int;
     fn access(pathname: *const c_char, mode: c_int) -> c_int;
+    fn getuid() -> u32;
+    fn geteuid() -> u32;
+    fn setuid(uid: u32) -> c_int;
+    fn setgid(gid: u32) -> c_int;
+    fn setgroups(size: usize, list: *const u32) -> c_int;
+    fn fchown(fd: c_int, owner: u32, group: u32) -> c_int;
     fn _exit(status: c_int) -> !;
 }
 
@@ -83,15 +93,30 @@ pub fn is_executable(path: &Path) -> bool {
     unsafe { access(c_path.as_ptr(), X_OK) == 0 }
 }
 
-/// Builds the final argv list, wrapping with `locksh-shim` when `req.use_shim` is true
-/// and `shim_path` exists and is executable.
-pub fn build_exec_argv(req: &ExecRequest, shim_path: &Path, effective_cwd: Option<&str>) -> Vec<String> {
-    if req.use_shim && is_executable(shim_path) {
+/// Builds the final argv list, wrapping with `locksh-shim` when `req.use_shim` is true.
+/// Fails closed with `ErrorKind::NotFound` if `req.use_shim` is true and `shim_path` is missing
+/// or not executable (never silently falls back to unshimmed execution).
+pub fn build_exec_argv(
+    req: &ExecRequest,
+    shim_path: &Path,
+    effective_cwd: Option<&str>,
+) -> io::Result<Vec<String>> {
+    if req.use_shim {
+        if !is_executable(shim_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "locksh-shim required but not found or not executable at {}",
+                    shim_path.display()
+                ),
+            ));
+        }
         let mut argv = vec![
             shim_path.to_string_lossy().into_owned(),
             "--drop-caps".to_string(),
             "--seccomp".to_string(),
             "--deny-net".to_string(),
+            "--allow-vsock".to_string(),
         ];
         if req.use_landlock {
             argv.push("--landlock".to_string());
@@ -112,9 +137,9 @@ pub fn build_exec_argv(req: &ExecRequest, shim_path: &Path, effective_cwd: Optio
         }
         argv.push("--".to_string());
         argv.extend(req.cmd.iter().cloned());
-        argv
+        Ok(argv)
     } else {
-        req.cmd.clone()
+        Ok(req.cmd.clone())
     }
 }
 
@@ -166,12 +191,31 @@ pub struct PtyChild {
 
 impl PtyChild {
     /// Allocates a Linux PTY via `/dev/ptmx`, sets the window size, forks a new session/process group,
-    /// attaches the slave PTY as controlling terminal on stdin/stdout/stderr, and execs the target command.
+    /// attaches the slave PTY as controlling terminal on stdin/stdout/stderr, drops privileges if root,
+    /// and execs the target command.
     pub fn spawn(req: &ExecRequest, shim_path: &Path) -> io::Result<Self> {
+        Self::spawn_as(req, shim_path, DEFAULT_UNPRIV_UID, DEFAULT_UNPRIV_GID)
+    }
+
+    /// Same as `spawn`, dropping privileges to `(target_uid, target_gid)` when `geteuid() == 0`.
+    pub fn spawn_as(
+        req: &ExecRequest,
+        shim_path: &Path,
+        target_uid: u32,
+        target_gid: u32,
+    ) -> io::Result<Self> {
         if req.cmd.is_empty() || req.cmd[0].is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "command cannot be empty",
+            ));
+        }
+
+        let is_root = unsafe { geteuid() == 0 };
+        if is_root && (target_uid == 0 || target_gid == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to execute guest child as root (uid/gid must be non-zero)",
             ));
         }
 
@@ -218,7 +262,7 @@ impl PtyChild {
             None => None,
         };
 
-        let argv_strings = build_exec_argv(req, shim_path, effective_cwd.as_deref());
+        let argv_strings = build_exec_argv(req, shim_path, effective_cwd.as_deref())?;
 
         let mut env_map: BTreeMap<String, String> = env::vars().collect();
         env_map
@@ -314,6 +358,14 @@ impl PtyChild {
                     _exit(126);
                 }
 
+                if is_root {
+                    if fchown(slave_fd, target_uid, target_gid) != 0 {
+                        let e = io::Error::last_os_error().raw_os_error().unwrap_or(1);
+                        write_child_err(err_write_raw, 7, e);
+                        _exit(126);
+                    }
+                }
+
                 if dup2(slave_fd, 0) < 0 || dup2(slave_fd, 1) < 0 || dup2(slave_fd, 2) < 0 {
                     let e = io::Error::last_os_error().raw_os_error().unwrap_or(1);
                     write_child_err(err_write_raw, 4, e);
@@ -321,6 +373,28 @@ impl PtyChild {
                 }
                 if slave_fd > 2 {
                     let _ = close(slave_fd);
+                }
+
+                if is_root {
+                    if setgroups(0, ptr::null()) != 0 {
+                        let e = io::Error::last_os_error().raw_os_error().unwrap_or(1);
+                        write_child_err(err_write_raw, 8, e);
+                        _exit(126);
+                    }
+                    if setgid(target_gid) != 0 {
+                        let e = io::Error::last_os_error().raw_os_error().unwrap_or(1);
+                        write_child_err(err_write_raw, 9, e);
+                        _exit(126);
+                    }
+                    if setuid(target_uid) != 0 {
+                        let e = io::Error::last_os_error().raw_os_error().unwrap_or(1);
+                        write_child_err(err_write_raw, 10, e);
+                        _exit(126);
+                    }
+                    if getuid() == 0 || geteuid() == 0 {
+                        write_child_err(err_write_raw, 11, EPERM);
+                        _exit(126);
+                    }
                 }
 
                 if let Some(ref c_cwd) = cwd_cstr {
@@ -380,6 +454,11 @@ impl PtyChild {
                 4 => "dup2 stdio",
                 5 => "chdir",
                 6 => "execve",
+                7 => "fchown slave pty",
+                8 => "setgroups",
+                9 => "setgid",
+                10 => "setuid",
+                11 => "verify non-root uid",
                 _ => "child setup",
             };
             return Err(io::Error::new(
@@ -510,14 +589,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_build_exec_argv_fallback_when_shim_missing() {
+    fn test_build_exec_argv_fails_closed_when_shim_missing() {
         let req = ExecRequest {
             cmd: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
             use_shim: true,
             ..Default::default()
         };
-        let argv = build_exec_argv(&req, Path::new("/nonexistent/locksh-shim"), None);
-        assert_eq!(argv, vec!["/bin/sh", "-c", "echo hi"]);
+        let err = build_exec_argv(&req, Path::new("/nonexistent/locksh-shim"), None)
+            .expect_err("expected fail-closed NotFound error when locksh-shim is missing");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
@@ -529,10 +609,18 @@ mod tests {
             ..Default::default()
         };
         // /bin/sh exists and is executable on Linux, so we can test wrapping logic directly.
-        let argv = build_exec_argv(&req, Path::new("/bin/sh"), Some("/tmp"));
+        let argv = build_exec_argv(&req, Path::new("/bin/sh"), Some("/tmp")).unwrap();
         assert_eq!(
             argv,
-            vec!["/bin/sh", "--drop-caps", "--seccomp", "--deny-net", "--", "/bin/sh"]
+            vec![
+                "/bin/sh",
+                "--drop-caps",
+                "--seccomp",
+                "--deny-net",
+                "--allow-vsock",
+                "--",
+                "/bin/sh"
+            ]
         );
     }
 
@@ -543,7 +631,7 @@ mod tests {
             use_shim: false,
             ..Default::default()
         };
-        let argv = build_exec_argv(&req, Path::new("/bin/sh"), None);
+        let argv = build_exec_argv(&req, Path::new("/bin/sh"), None).unwrap();
         assert_eq!(argv, vec!["/bin/sh"]);
     }
 }

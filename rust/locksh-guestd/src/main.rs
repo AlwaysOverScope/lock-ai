@@ -15,7 +15,7 @@ use locksh_guestd::init;
 use locksh_guestd::proto::{
     read_exec_request, try_read_host_frame, write_guest_frame, GuestFrame, HostFrame,
 };
-use locksh_guestd::pty::{self, PtyChild, DEFAULT_SHIM_PATH};
+use locksh_guestd::pty::{self, PtyChild, DEFAULT_SHIM_PATH, DEFAULT_UNPRIV_GID, DEFAULT_UNPRIV_UID};
 use locksh_guestd::vsock::{
     poll_readable_or_wakeup, probe_vsock, GuestListener, GuestStream, DEFAULT_GUEST_EXEC_PORT,
 };
@@ -23,13 +23,16 @@ use locksh_guestd::vsock::{
 const USAGE: &str = "\
 Usage:
   locksh-guestd --check [--port <port>] [--shim <path>]
-  locksh-guestd [--port <port>] [--listen-unix <path>] [--pid1] [--shim <path>]
+  locksh-guestd [--port <port>] [--listen-unix <path>] [--pid1] [--shim <path>] [--require-shim] [--uid <uid>] [--gid <gid>]
 
 Options:
   --port <port>          AF_VSOCK port to listen on (default: 7702)
   --listen-unix <path>   Listen on a Unix domain socket instead of AF_VSOCK (for tests/dev)
   --pid1                 Run in MicroVM PID 1 mode (mount virtual fs, reap zombies, poweroff on SIGTERM)
   --shim <path>          Path to locksh-shim binary (default: /usr/local/bin/locksh-shim)
+  --require-shim         Always require locksh-shim even on --listen-unix connections (always enforced on AF_VSOCK)
+  --uid <uid>            Unprivileged UID to drop to when running as root (default: 1000)
+  --gid <gid>            Unprivileged GID to drop to when running as root (default: 1000)
   --check                Print JSON capability/status report and exit
   -h, --help             Show this help text";
 
@@ -39,6 +42,9 @@ struct Config {
     listen_unix: Option<PathBuf>,
     pid1: bool,
     shim_path: PathBuf,
+    require_shim: bool,
+    uid: u32,
+    gid: u32,
     check: bool,
     help: bool,
 }
@@ -50,10 +56,23 @@ impl Default for Config {
             listen_unix: None,
             pid1: false,
             shim_path: PathBuf::from(DEFAULT_SHIM_PATH),
+            require_shim: false,
+            uid: DEFAULT_UNPRIV_UID,
+            gid: DEFAULT_UNPRIV_GID,
             check: false,
             help: false,
         }
     }
+}
+
+fn parse_nonzero_id(flag: &str, val: &str) -> Result<u32, String> {
+    let id: u32 = val
+        .parse()
+        .map_err(|_| format!("invalid {} value '{}'", flag, val))?;
+    if id == 0 {
+        return Err(format!("{} must be greater than 0 (non-root)", flag));
+    }
+    Ok(id)
 }
 
 fn parse_port(val: &str) -> Result<u32, String> {
@@ -107,10 +126,35 @@ where
                 cfg.shim_path = PathBuf::from(val);
             }
             "--pid1" => cfg.pid1 = true,
+            "--require-shim" => cfg.require_shim = true,
+            "--uid" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --uid".to_string())?;
+                let vs = val
+                    .to_str()
+                    .ok_or_else(|| "non-UTF-8 value for --uid".to_string())?;
+                cfg.uid = parse_nonzero_id("--uid", vs)?;
+            }
+            "--gid" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --gid".to_string())?;
+                let vs = val
+                    .to_str()
+                    .ok_or_else(|| "non-UTF-8 value for --gid".to_string())?;
+                cfg.gid = parse_nonzero_id("--gid", vs)?;
+            }
             "--check" => cfg.check = true,
             "-h" | "--help" => cfg.help = true,
             other if other.starts_with("--port=") => {
                 cfg.port = parse_port(&other["--port=".len()..])?;
+            }
+            other if other.starts_with("--uid=") => {
+                cfg.uid = parse_nonzero_id("--uid", &other["--uid=".len()..])?;
+            }
+            other if other.starts_with("--gid=") => {
+                cfg.gid = parse_nonzero_id("--gid", &other["--gid=".len()..])?;
             }
             other if other.starts_with("--listen-unix=") => {
                 let val = &other["--listen-unix=".len()..];
@@ -147,9 +191,17 @@ fn send_frame_locked(writer: &Arc<Mutex<GuestStream>>, frame: &GuestFrame) -> io
     write_guest_frame(&mut *guard, frame)
 }
 
-fn handle_connection(mut stream: GuestStream, shim_path: &Path) {
+fn handle_connection(
+    mut stream: GuestStream,
+    shim_path: &Path,
+    require_shim: bool,
+    target_uid: u32,
+    target_gid: u32,
+) {
+    let is_vsock = matches!(stream, GuestStream::Vsock(_));
+
     // 1. Read initial ExecRequest frame.
-    let req = match read_exec_request(&mut stream) {
+    let mut req = match read_exec_request(&mut stream) {
         Ok(r) => r,
         Err(e) => {
             let _ = write_guest_frame(
@@ -162,8 +214,13 @@ fn handle_connection(mut stream: GuestStream, shim_path: &Path) {
         }
     };
 
-    // 2. Spawn PTY child process.
-    let child = match PtyChild::spawn(&req, shim_path) {
+    // Always force locksh-shim confinement on AF_VSOCK (MicroVM) connections or when --require-shim is set.
+    if is_vsock || require_shim {
+        req.use_shim = true;
+    }
+
+    // 2. Spawn PTY child process (dropping root privileges to target_uid:target_gid when running as root).
+    let child = match PtyChild::spawn_as(&req, shim_path, target_uid, target_gid) {
         Ok(c) => c,
         Err(e) => {
             let _ = write_guest_frame(
@@ -365,6 +422,9 @@ fn run_daemon(cfg: Config) -> i32 {
     };
 
     let shim_path = Arc::new(cfg.shim_path);
+    let require_shim = cfg.require_shim;
+    let target_uid = cfg.uid;
+    let target_gid = cfg.gid;
     let wakeup_fd = runtime.shutdown_wakeup_fd();
 
     while !init::shutdown_requested() {
@@ -390,7 +450,9 @@ fn run_daemon(cfg: Config) -> i32 {
                 let shim = Arc::clone(&shim_path);
                 if let Err(e) = thread::Builder::new()
                     .name("guest-exec".to_string())
-                    .spawn(move || handle_connection(stream, &shim))
+                    .spawn(move || {
+                        handle_connection(stream, &shim, require_shim, target_uid, target_gid)
+                    })
                 {
                     eprintln!("locksh-guestd: failed to spawn connection thread: {}", e);
                 }
@@ -451,6 +513,9 @@ mod tests {
         assert_eq!(cfg.listen_unix, None);
         assert!(!cfg.pid1);
         assert_eq!(cfg.shim_path, PathBuf::from("/usr/local/bin/locksh-shim"));
+        assert!(!cfg.require_shim);
+        assert_eq!(cfg.uid, 1000);
+        assert_eq!(cfg.gid, 1000);
         assert!(!cfg.check);
 
         let cfg2 = parse_args(os_args(&[
@@ -461,6 +526,10 @@ mod tests {
             "--pid1",
             "--shim",
             "/opt/locksh-shim",
+            "--require-shim",
+            "--uid",
+            "2000",
+            "--gid=2001",
             "--check",
         ]))
         .unwrap();
@@ -468,6 +537,9 @@ mod tests {
         assert_eq!(cfg2.listen_unix, Some(PathBuf::from("/tmp/guestd.sock")));
         assert!(cfg2.pid1);
         assert_eq!(cfg2.shim_path, PathBuf::from("/opt/locksh-shim"));
+        assert!(cfg2.require_shim);
+        assert_eq!(cfg2.uid, 2000);
+        assert_eq!(cfg2.gid, 2001);
         assert!(cfg2.check);
     }
 
@@ -475,6 +547,8 @@ mod tests {
     fn test_parse_errors() {
         assert!(parse_args(os_args(&["locksh-guestd", "--port", "0"])).is_err());
         assert!(parse_args(os_args(&["locksh-guestd", "--port", "abc"])).is_err());
+        assert!(parse_args(os_args(&["locksh-guestd", "--uid", "0"])).is_err());
+        assert!(parse_args(os_args(&["locksh-guestd", "--gid=0"])).is_err());
         assert!(parse_args(os_args(&["locksh-guestd", "--listen-unix"])).is_err());
         assert!(parse_args(os_args(&["locksh-guestd", "--unknown"])).is_err());
     }

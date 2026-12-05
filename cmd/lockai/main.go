@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -101,6 +104,7 @@ func runDaemon(ctx context.Context, args []string) error {
 	lockctlBin := fs.String("lockctl", "", "path to static lockctl binary")
 	shimBin := fs.String("shim", "", "path to Rust locksh-shim binary")
 	enableProxy := fs.Bool("proxy", true, "enable host credential-masking egress proxy per sandbox")
+	allowUnauth := fs.Bool("allow-unauthenticated", false, "disable automatic API token generation on loopback (unsafe; local dev only)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -118,6 +122,12 @@ func runDaemon(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+
+	apiToken, tokenFile, err := resolveDaemonAPIToken(*listen, absState, *allowUnauth)
+	if err != nil {
+		return err
+	}
+
 	orch, err := control.NewOrchestrator(control.DaemonConfig{
 		StateDir:      absState,
 		ExportDir:     filepath.Join(absState, "exports"),
@@ -129,6 +139,7 @@ func runDaemon(ctx context.Context, args []string) error {
 		ListenAddr:    *listen,
 		EnableProxy:   *enableProxy,
 		AuditLogPath:  filepath.Join(absState, "audit.jsonl"),
+		APIToken:      apiToken,
 	})
 	if err != nil {
 		return err
@@ -140,10 +151,70 @@ func runDaemon(ctx context.Context, args []string) error {
 	fmt.Printf("lock-ai control plane listening on http://%s\n", *listen)
 	fmt.Printf("  Web Prompt Console: http://%s/\n", *listen)
 	fmt.Printf("  State dir:          %s\n", absState)
+	if tokenFile != "" {
+		fmt.Printf("  API token (0600):   %s\n", tokenFile)
+	} else if apiToken != "" {
+		fmt.Printf("  API auth:           enabled (LOCKAI_API_TOKEN)\n")
+	} else {
+		fmt.Printf("  API auth:           DISABLED (--allow-unauthenticated on loopback)\n")
+	}
 	fmt.Printf("  lockctl binary:     %s\n", h.Lockctl)
 	fmt.Printf("  Rust locksh-shim:   %s\n", h.Shim)
 	fmt.Printf("  Landlock LSM:       available=%v abi=%d\n", h.Landlock.Available, h.Landlock.ABI)
 	return srv.ListenAndServe(ctx, *listen)
+}
+
+func isLoopbackListenAddr(listenAddr string) bool {
+	trimmed := strings.TrimSpace(listenAddr)
+	if trimmed == "" {
+		return true
+	}
+	host := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	switch host {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveDaemonAPIToken(listenAddr, stateDir string, allowUnauthenticated bool) (token string, tokenPath string, err error) {
+	if envTok := strings.TrimSpace(os.Getenv("LOCKAI_API_TOKEN")); envTok != "" {
+		return envTok, "", nil
+	}
+	if !isLoopbackListenAddr(listenAddr) {
+		return "", "", fmt.Errorf("refusing to listen on non-loopback address %q without LOCKAI_API_TOKEN", listenAddr)
+	}
+	if allowUnauthenticated {
+		return "", "", nil
+	}
+
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return "", "", fmt.Errorf("create state dir %q: %w", stateDir, err)
+	}
+	path := filepath.Join(stateDir, "api.token")
+	if raw, readErr := os.ReadFile(path); readErr == nil {
+		if existing := strings.TrimSpace(string(raw)); existing != "" {
+			_ = os.Chmod(path, 0o600)
+			return existing, path, nil
+		}
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return "", "", fmt.Errorf("read %q: %w", path, readErr)
+	}
+
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", "", fmt.Errorf("generate API token: %w", err)
+	}
+	generated := hex.EncodeToString(buf[:])
+	if err := os.WriteFile(path, []byte(generated+"\n"), 0o600); err != nil {
+		return "", "", fmt.Errorf("persist API token to %q: %w", path, err)
+	}
+	return generated, path, nil
 }
 
 func runHealth(ctx context.Context, args []string) error {

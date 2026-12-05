@@ -357,3 +357,32 @@ fn test_pid1_reaper_mode_preserves_exit_code_and_handles_sigterm() {
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn test_require_shim_fails_closed_when_shim_missing() {
+    let daemon = DaemonGuard::start(
+        "require-shim",
+        &["--require-shim", "--shim", "/nonexistent/locksh-shim"],
+    );
+    let mut stream = daemon.connect();
+    let req = ExecRequest {
+        cmd: vec!["/bin/echo".to_string(), "should-not-run".to_string()],
+        cwd: Some("/tmp".to_string()),
+        env: BTreeMap::new(),
+        cols: 80,
+        rows: 24,
+        use_shim: false, // attacker attempts to bypass shim; --require-shim must override
+        use_landlock: false,
+    };
+    write_exec_request(&mut stream, &req).expect("send ExecRequest");
+    match try_read_guest_frame(&mut stream).expect("read guest frame") {
+        Some(GuestFrame::Error { message }) => {
+            assert!(
+                message.contains("locksh-shim"),
+                "expected locksh-shim error message, got: {}",
+                message
+            );
+        }
+        other => panic!("expected GuestFrame::Error when shim is missing, got {:?}", other),
+    }
+}

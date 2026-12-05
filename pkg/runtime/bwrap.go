@@ -369,8 +369,13 @@ func (d *BwrapDriver) BuildArgs(info *SandboxInfo, spec SandboxSpec, cmd Command
 		args = append(args, "--remount-ro", "/usr/local/bin")
 	}
 
-	// Mount ONLY the sandbox's shared ephemeral workspace read-write at /workspace.
-	args = append(args, "--bind", info.WorkspaceDir, "/workspace")
+	// Mount ONLY the sandbox's shared ephemeral workspace at /workspace
+	// (read-only when SessionOverrides sets read_only_workspace=true).
+	if cmd.ReadOnlyWorkspace {
+		args = append(args, "--ro-bind", info.WorkspaceDir, "/workspace")
+	} else {
+		args = append(args, "--bind", info.WorkspaceDir, "/workspace")
+	}
 
 	// Mount ONLY the sandbox broker (and optional proxy) Unix socket into /run/lockai.
 	args = appendSocketMounts(args, spec)
@@ -462,6 +467,10 @@ func (d *BwrapDriver) BuildArgs(info *SandboxInfo, spec SandboxSpec, cmd Command
 			}
 		}
 		if spec.UseLandlock {
+			wsFlag := "--rw"
+			if cmd.ReadOnlyWorkspace {
+				wsFlag = "--ro"
+			}
 			shimArgs = append(shimArgs,
 				"--landlock",
 				"--ro-if-exists", "/usr",
@@ -472,7 +481,7 @@ func (d *BwrapDriver) BuildArgs(info *SandboxInfo, spec SandboxSpec, cmd Command
 				"--ro-if-exists", "/etc",
 				"--ro-if-exists", "/proc",
 				"--rw", "/dev",
-				"--rw", "/workspace",
+				wsFlag, "/workspace",
 				"--rw", "/tmp",
 				"--rw", "/run/lockai",
 			)

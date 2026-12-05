@@ -16,6 +16,8 @@ pub const SOCK_STREAM: c_int = 1;
 pub const SOCK_CLOEXEC: c_int = 0o2000000;
 /// Wildcard CID accepting connections from any context (`VMADDR_CID_ANY`).
 pub const VMADDR_CID_ANY: u32 = 0xFFFF_FFFF;
+/// Host hypervisor CID (`VMADDR_CID_HOST`). Only connections from CID 2 are trusted.
+pub const VMADDR_CID_HOST: u32 = 2;
 /// Default guest exec port matching `pkg/runtime/firecracker.go`'s `DefaultFirecrackerGuestExecPort`.
 pub const DEFAULT_GUEST_EXEC_PORT: u32 = 7702;
 
@@ -67,6 +69,11 @@ extern "C" {
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn close(fd: c_int) -> c_int;
+}
+
+/// Returns `true` only when the peer CID matches the trusted host hypervisor (`VMADDR_CID_HOST`).
+pub const fn is_allowed_vsock_peer_cid(cid: u32) -> bool {
+    cid == VMADDR_CID_HOST
 }
 
 /// Probes whether the kernel has `AF_VSOCK` support enabled.
@@ -150,6 +157,16 @@ impl VsockListener {
             }
             // SAFETY: `accept4` returned a fresh valid fd.
             let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            if (peer_len as usize) < std::mem::size_of::<SockaddrVm>()
+                || !is_allowed_vsock_peer_cid(peer.svm_cid)
+            {
+                eprintln!(
+                    "locksh-guestd: rejecting AF_VSOCK connection from untrusted peer CID {} (expected host CID {})",
+                    peer.svm_cid, VMADDR_CID_HOST
+                );
+                drop(fd);
+                continue;
+            }
             return Ok(VsockStream { fd });
         }
     }
@@ -428,5 +445,16 @@ mod tests {
     #[test]
     fn test_probe_vsock_does_not_panic() {
         let _ = probe_vsock();
+    }
+
+    #[test]
+    fn test_vsock_peer_cid_host_only() {
+        assert_eq!(VMADDR_CID_HOST, 2);
+        assert!(is_allowed_vsock_peer_cid(VMADDR_CID_HOST));
+        assert!(!is_allowed_vsock_peer_cid(0)); // hypervisor reserved
+        assert!(!is_allowed_vsock_peer_cid(1)); // VMADDR_CID_LOCAL (guest loopback)
+        assert!(!is_allowed_vsock_peer_cid(3)); // guest CID
+        assert!(!is_allowed_vsock_peer_cid(42));
+        assert!(!is_allowed_vsock_peer_cid(VMADDR_CID_ANY));
     }
 }
