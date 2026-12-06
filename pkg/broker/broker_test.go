@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -13,7 +14,6 @@ import (
 	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -666,18 +666,23 @@ func TestEgressProxyPolicySecretInjectionAndRedaction(t *testing.T) {
 
 	proxy := NewEgressProxy(eng, vault, audit)
 	proxy.SetContext("sb-proxy", "sess-proxy", "agent")
+	sockPath := filepath.Join(t.TempDir(), "proxy.sock")
+	if err := proxy.StartUnix(sockPath); err != nil {
+		t.Fatalf("StartUnix: %v", err)
+	}
 	if err := proxy.StartTCP("127.0.0.1:0"); err != nil {
 		t.Fatalf("StartTCP: %v", err)
 	}
 	defer proxy.Close()
 
-	proxyURL, err := url.Parse("http://" + proxy.Addr())
-	if err != nil {
-		t.Fatal(err)
-	}
+	tcpAuthHeader := "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("lockai:"+proxy.TCPAuthToken())) + "\r\n"
+
+	// HTTP proxy client over Unix socket (proxy.sock) where SecretVault injection applies.
 	client := &http.Client{
 		Transport: &http.Transport{
-			Proxy: http.ProxyURL(proxyURL),
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
 		},
 		Timeout: 5 * time.Second,
 	}
@@ -693,12 +698,12 @@ func TestEgressProxyPolicySecretInjectionAndRedaction(t *testing.T) {
 		t.Fatalf("expected 403 Forbidden for unallowed domain, got %d", resp.StatusCode)
 	}
 
-	// 2. CONNECT tunnel to unallowed domain -> 403 Forbidden.
-	conn, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	// 2. Authenticated CONNECT tunnel to unallowed domain -> 403 Forbidden.
+	conn, err := net.DialTimeout("tcp", proxy.TCPAddr(), 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial proxy: %v", err)
 	}
-	_, _ = io.WriteString(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, _ = io.WriteString(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n"+tcpAuthHeader+"\r\n")
 	br := bufio.NewReader(conn)
 	statusLine, _ := br.ReadString('\n')
 	_ = conn.Close()
@@ -706,7 +711,7 @@ func TestEgressProxyPolicySecretInjectionAndRedaction(t *testing.T) {
 		t.Fatalf("expected 403 for unallowed CONNECT, got %q", statusLine)
 	}
 
-	// 3. Allow 127.0.0.1 live -> HTTP succeeds with secret injection AND redaction!
+	// 3. Allow 127.0.0.1 live -> HTTP over proxy.sock succeeds with secret injection AND redaction!
 	eng.AllowDomainLive("127.0.0.1", nil, time.Minute, "", "operator", "allow upstream")
 	req, _ = http.NewRequest(http.MethodGet, upstream.URL+"/allowed", nil)
 	req.Header.Set("X-Token", "sub-"+placeholder)
@@ -736,7 +741,7 @@ func TestEgressProxyPolicySecretInjectionAndRedaction(t *testing.T) {
 		t.Fatalf("raw secret leaked in proxy response header: %s", resp.Header.Get("X-Leaked"))
 	}
 
-	// 4. CONNECT tunnel to allowlisted 127.0.0.1 succeeds when its port is explicitly in AllowedConnectPorts!
+	// 4. Authenticated CONNECT tunnel to allowlisted 127.0.0.1 succeeds when its port is explicitly in AllowedConnectPorts!
 	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -757,13 +762,13 @@ func TestEgressProxyPolicySecretInjectionAndRedaction(t *testing.T) {
 		_, _ = io.Copy(c, c)
 	}()
 
-	conn, err = net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	conn, err = net.DialTimeout("tcp", proxy.TCPAddr(), 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial proxy for CONNECT: %v", err)
 	}
 	defer conn.Close()
 	targetAddr := echoLn.Addr().String()
-	_, _ = io.WriteString(conn, "CONNECT "+targetAddr+" HTTP/1.1\r\nHost: "+targetAddr+"\r\n\r\n")
+	_, _ = io.WriteString(conn, "CONNECT "+targetAddr+" HTTP/1.1\r\nHost: "+targetAddr+"\r\n"+tcpAuthHeader+"\r\n")
 	br = bufio.NewReader(conn)
 	statusLine, err = br.ReadString('\n')
 	if err != nil || !strings.Contains(statusLine, "200") {

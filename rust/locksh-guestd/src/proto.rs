@@ -656,6 +656,9 @@ pub struct ExecRequest {
     pub use_shim: bool,
     pub use_landlock: bool,
     pub read_only_workspace: bool,
+    pub max_fsize_mb: Option<u64>,
+    pub max_procs: Option<u64>,
+    pub max_cpu_sec: Option<u64>,
 }
 
 impl Default for ExecRequest {
@@ -669,6 +672,9 @@ impl Default for ExecRequest {
             use_shim: true,
             use_landlock: false,
             read_only_workspace: false,
+            max_fsize_mb: None,
+            max_procs: None,
+            max_cpu_sec: None,
         }
     }
 }
@@ -701,9 +707,19 @@ impl ExecRequest {
         use std::fmt::Write as _;
         let _ = write!(
             out,
-            ",\"cols\":{},\"rows\":{},\"use_shim\":{},\"use_landlock\":{},\"read_only_workspace\":{}}}",
+            ",\"cols\":{},\"rows\":{},\"use_shim\":{},\"use_landlock\":{},\"read_only_workspace\":{}",
             self.cols, self.rows, self.use_shim, self.use_landlock, self.read_only_workspace
         );
+        if let Some(mb) = self.max_fsize_mb.filter(|&v| v > 0) {
+            let _ = write!(out, ",\"max_fsize_mb\":{}", mb);
+        }
+        if let Some(procs) = self.max_procs.filter(|&v| v > 0) {
+            let _ = write!(out, ",\"max_procs\":{}", procs);
+        }
+        if let Some(sec) = self.max_cpu_sec.filter(|&v| v > 0) {
+            let _ = write!(out, ",\"max_cpu_sec\":{}", sec);
+        }
+        out.push('}');
         out
     }
 
@@ -777,6 +793,10 @@ impl ExecRequest {
             })?,
         };
 
+        let max_fsize_mb = parse_optional_positive_u64(obj, "max_fsize_mb")?;
+        let max_procs = parse_optional_positive_u64(obj, "max_procs")?;
+        let max_cpu_sec = parse_optional_positive_u64(obj, "max_cpu_sec")?;
+
         Ok(Self {
             cmd,
             cwd,
@@ -786,7 +806,32 @@ impl ExecRequest {
             use_shim,
             use_landlock,
             read_only_workspace,
+            max_fsize_mb,
+            max_procs,
+            max_cpu_sec,
         })
+    }
+}
+
+fn parse_optional_positive_u64(
+    obj: &BTreeMap<String, JsonValue>,
+    field: &str,
+) -> Result<Option<u64>, ProtoError> {
+    match obj.get(field) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| ProtoError(format!("'{}' must be an integer", field)))?;
+            if n < 0 {
+                return Err(ProtoError(format!("'{}' value {} out of range", field, n)));
+            }
+            if n == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(n as u64))
+            }
+        }
     }
 }
 
@@ -1057,6 +1102,9 @@ mod tests {
             use_shim: true,
             use_landlock: true,
             read_only_workspace: true,
+            max_fsize_mb: Some(512),
+            max_procs: Some(128),
+            max_cpu_sec: Some(600),
         };
         let json = req.to_json();
         let decoded = ExecRequest::from_json(&json).unwrap();
@@ -1072,6 +1120,9 @@ mod tests {
         assert!(minimal.use_shim);
         assert!(!minimal.use_landlock);
         assert!(!minimal.read_only_workspace);
+        assert_eq!(minimal.max_fsize_mb, None);
+        assert_eq!(minimal.max_procs, None);
+        assert_eq!(minimal.max_cpu_sec, None);
 
         // Empty cmd rejected
         assert!(ExecRequest::from_json(r#"{"cmd":[]}"#).is_err());

@@ -170,14 +170,29 @@ func ValidateGrant(grant TempGrant) error {
 		if target == "" {
 			return fmt.Errorf("%w: empty git_push target", ErrInvalidGrant)
 		}
-		if target == "*" || target == "*:*" || target == ":*" || strings.HasSuffix(target, ":*") || strings.Trim(target, "*: ") == "" {
+		if strings.Trim(target, "*:/ ") == "" {
 			return fmt.Errorf("%w: wildcard git_push target %q is not allowed", ErrInvalidGrant, grant.Target)
 		}
 		if idx := strings.IndexByte(target, ':'); idx >= 0 {
 			branchPart := strings.TrimSpace(target[idx+1:])
-			if branchPart == "" || strings.Trim(branchPart, "*") == "" {
+			if branchPart == "" || strings.Trim(branchPart, "*") == "" || strings.Trim(branchPart, "*/ ") == "" {
 				return fmt.Errorf("%w: wildcard git_push target %q is not allowed", ErrInvalidGrant, grant.Target)
 			}
+			return nil
+		}
+		if idx := strings.IndexByte(target, '/'); idx >= 0 {
+			remotePart := strings.TrimSpace(target[:idx])
+			branchPart := strings.TrimSpace(target[idx+1:])
+			if remotePart == "" || strings.Trim(remotePart, "*") == "" {
+				return fmt.Errorf("%w: wildcard git_push target %q is not allowed", ErrInvalidGrant, grant.Target)
+			}
+			if branchPart == "" || strings.Trim(branchPart, "*") == "" || strings.Trim(branchPart, "*/ ") == "" {
+				return fmt.Errorf("%w: wildcard git_push target %q is not allowed", ErrInvalidGrant, grant.Target)
+			}
+			return nil
+		}
+		if strings.Trim(target, "*") == "" {
+			return fmt.Errorf("%w: wildcard git_push target %q is not allowed", ErrInvalidGrant, grant.Target)
 		}
 		return nil
 	default:

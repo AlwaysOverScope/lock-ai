@@ -186,6 +186,20 @@ func (v *SecretVault) RedactString(s string) string {
 	return string(v.Redact([]byte(s)))
 }
 
+// ContainsSecret reports whether s contains any tracked real secret value
+// (including URL-encoded and Base64-encoded variants).
+func (v *SecretVault) ContainsSecret(s string) bool {
+	if v == nil || s == "" {
+		return false
+	}
+	for _, sec := range v.collectSecrets() {
+		if strings.Contains(s, sec) {
+			return true
+		}
+	}
+	return false
+}
+
 // MaxSecretLen returns the maximum byte length among all tracked secrets and
 // their encoded forms (URL-encoded, Base64), or 0 if no secrets are tracked.
 func (v *SecretVault) MaxSecretLen() int {

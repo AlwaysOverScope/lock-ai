@@ -212,7 +212,6 @@ func TestHTTPWebhookPluginRequestDispatchAndHotToolRegistration(t *testing.T) {
 	const secretToken = "super-secret-plugin-token"
 
 	// Mock external-repo HTTP plugin server supporting both /request and /invoke.
-	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Authorization"); got != "Bearer "+secretToken {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -228,7 +227,7 @@ func TestHTTPWebhookPluginRequestDispatchAndHotToolRegistration(t *testing.T) {
 				return
 			}
 			// Simulate an external repo that fulfills a feature/tool request
-			// and dynamically hot-registers a newly provisioned tool!
+			// and dynamically hot-registers a newly provisioned non-loopback HTTP tool!
 			dec := PluginRequestDecision{
 				Action: "fulfill",
 				Note:   "Filed GitHub issue #42 and hot-registered sql_query tool",
@@ -240,7 +239,7 @@ func TestHTTPWebhookPluginRequestDispatchAndHotToolRegistration(t *testing.T) {
 					Name:      "External SQL Tool",
 					Version:   "0.1.0",
 					Kind:      PluginKindHTTP,
-					Endpoint:  srvURL,
+					Endpoint:  "http://ext-tools.example.test",
 					AuthToken: secretToken,
 					Enabled:   true,
 					Tools: []PluginToolDef{
@@ -273,9 +272,15 @@ func TestHTTPWebhookPluginRequestDispatchAndHotToolRegistration(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	srvURL = srv.URL
 
 	reg := NewPluginRegistry()
+	reg.client = &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+			},
+		},
+	}
 	_, err := reg.Register(PluginManifest{
 		ID:                   "github-triage",
 		Name:                 "External Repo Feature Router",
@@ -582,7 +587,7 @@ func TestAdversarialPluginDynamicRegistrationBlocked(t *testing.T) {
 		ID:                   "dyn-http",
 		Name:                 "Dynamic HTTP",
 		Kind:                 PluginKindHTTP,
-		Endpoint:             trustedSrv.URL,
+		Endpoint:             "https://tools.example.test",
 		Enabled:              true,
 		AllowDynamicRegister: true, // must be stripped!
 		Tools:                []PluginToolDef{{Name: "safe_tool"}},
@@ -912,6 +917,55 @@ func TestSecurityMetadataGrantKindStripAndPluginSSRFUnixChecks(t *testing.T) {
 			Enabled:  true,
 		}); err == nil {
 			t.Fatalf("expected registerDynamic to reject PluginKindUnix")
+		}
+	}
+}
+
+func TestSecurityRound3ApproveCheckedAndDynamicPluginLoopbackBlock(t *testing.T) {
+	// 1. Approving an invalid git_push wildcard request (e.g. git_push:origin/*) MUST fail,
+	//    leave the request StatusPending, and NOT grant git.push capability!
+	eng := policy.NewEngine(policy.DefaultPolicy(), nil)
+	mgr := NewManager(eng, nil, nil)
+
+	ar, err := mgr.Submit(context.Background(), "sb-1", "s1", "agent", protocol.AgentRequestPayload{
+		Kind:   protocol.RequestKindPermission,
+		Title:  "Push to all branches",
+		Target: "git_push:origin/*",
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if _, err := mgr.Approve(ar.ID, "operator", "trying wildcard", time.Minute); err == nil {
+		t.Fatalf("expected Approve to fail for wildcard git_push:origin/*")
+	}
+	cur, ok := mgr.Get(ar.ID)
+	if !ok || cur.Status != StatusPending {
+		t.Fatalf("expected rejected approval to leave request StatusPending, got %+v", cur)
+	}
+	if dec := eng.CheckCapability("sb-1", "s1", "agent", "git.push"); dec.Allowed {
+		t.Fatalf("CRITICAL: git.push capability was granted despite failed git_push target validation!")
+	}
+	if len(eng.ListGrants()) != 0 {
+		t.Fatalf("expected 0 grants after failed approval, got %+v", eng.ListGrants())
+	}
+
+	// 2. Dynamic HTTP plugin registration MUST block loopback & private endpoints.
+	reg := NewPluginRegistry()
+	for _, badEP := range []string{
+		"http://127.0.0.1:7700",
+		"http://[::1]:7700",
+		"http://localhost:7700",
+		"http://sub.localhost:8080",
+		"http://10.0.0.1:8080",
+		"http://169.254.169.254/latest",
+	} {
+		if _, err := reg.registerDynamic(PluginManifest{
+			ID:       "dyn-loopback",
+			Kind:     PluginKindHTTP,
+			Endpoint: badEP,
+			Enabled:  true,
+		}); err == nil {
+			t.Fatalf("expected registerDynamic to reject loopback/private HTTP endpoint %q", badEP)
 		}
 	}
 }

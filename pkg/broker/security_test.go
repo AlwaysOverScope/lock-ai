@@ -264,15 +264,24 @@ func TestSecurityEgressProxyHardening(t *testing.T) {
 	audit, _ := policy.NewAuditLog("", 50)
 	proxy := NewEgressProxy(eng, NewSecretVault(), audit)
 	proxy.SetContext("sb-pinned", "sess-pinned", "unprivileged")
+	sockPath := filepath.Join(t.TempDir(), "proxy.sock")
+	if err := proxy.StartUnix(sockPath); err != nil {
+		t.Fatalf("StartUnix: %v", err)
+	}
 	if err := proxy.StartTCP("127.0.0.1:0"); err != nil {
 		t.Fatalf("StartTCP: %v", err)
 	}
 	defer proxy.Close()
 
-	proxyURL, _ := url.Parse("http://" + proxy.Addr())
+	tcpAuthHdr := "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("lockai:"+proxy.TCPAuthToken())) + "\r\n"
+
 	client := &http.Client{
-		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
-		Timeout:   5 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+		Timeout: 5 * time.Second,
 	}
 
 	// (a) Spoofing X-LockAI-Role: privileged-role and X-LockAI-Sandbox: sb-other MUST be ignored (403).
@@ -296,11 +305,11 @@ func TestSecurityEgressProxyHardening(t *testing.T) {
 
 	// (b) CONNECT to non-443 port on an allowlisted non-loopback domain MUST be blocked (403).
 	eng.AllowDomainLive("allowed.internal.test", nil, time.Minute, "", "test", "allow test domain")
-	conn, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	conn, err := net.DialTimeout("tcp", proxy.TCPAddr(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = io.WriteString(conn, "CONNECT allowed.internal.test:22 HTTP/1.1\r\nHost: allowed.internal.test:22\r\n\r\n")
+	_, _ = io.WriteString(conn, "CONNECT allowed.internal.test:22 HTTP/1.1\r\nHost: allowed.internal.test:22\r\n"+tcpAuthHdr+"\r\n")
 	br := bufio.NewReader(conn)
 	statusLine, _ := br.ReadString('\n')
 	_ = conn.Close()
@@ -334,11 +343,11 @@ func TestSecurityEgressProxyHardening(t *testing.T) {
 	}
 	defer holdLn.Close()
 	// Before adding holdLn's ephemeral port to AllowedConnectPorts, CONNECT to 127.0.0.1:<port> MUST fail (403).
-	blockedConn, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	blockedConn, err := net.DialTimeout("tcp", proxy.TCPAddr(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = io.WriteString(blockedConn, "CONNECT "+holdLn.Addr().String()+" HTTP/1.1\r\nHost: "+holdLn.Addr().String()+"\r\n\r\n")
+	_, _ = io.WriteString(blockedConn, "CONNECT "+holdLn.Addr().String()+" HTTP/1.1\r\nHost: "+holdLn.Addr().String()+"\r\n"+tcpAuthHdr+"\r\n")
 	blockedLine, _ := bufio.NewReader(blockedConn).ReadString('\n')
 	_ = blockedConn.Close()
 	if !strings.Contains(blockedLine, "403") {
@@ -362,12 +371,12 @@ func TestSecurityEgressProxyHardening(t *testing.T) {
 		_, _ = io.Copy(io.Discard, c)
 	}()
 
-	tConn, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	tConn, err := net.DialTimeout("tcp", proxy.TCPAddr(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tConn.Close()
-	_, _ = io.WriteString(tConn, "CONNECT "+holdLn.Addr().String()+" HTTP/1.1\r\nHost: "+holdLn.Addr().String()+"\r\n\r\n")
+	_, _ = io.WriteString(tConn, "CONNECT "+holdLn.Addr().String()+" HTTP/1.1\r\nHost: "+holdLn.Addr().String()+"\r\n"+tcpAuthHdr+"\r\n")
 	tbr := bufio.NewReader(tConn)
 	line, err := tbr.ReadString('\n')
 	if err != nil || !strings.Contains(line, "200") {
@@ -1328,7 +1337,7 @@ func TestSecurityGitConfigSingleLineAllowlistAndRemotePolicy(t *testing.T) {
 	}
 	for _, badURL := range badRemotes {
 		rm := map[string]*gitRemoteConfig{"origin": {URLs: []string{badURL}}}
-		if err := b.validateRemoteURLs(context.Background(), env, "coder", rm, "origin", false); err == nil {
+		if _, err := b.validateRemoteURLs(context.Background(), env, "coder", rm, "origin", false); err == nil {
 			t.Fatalf("expected remote URL %q blocked by policy/SSRF/userinfo guard", badURL)
 		}
 	}
@@ -1417,12 +1426,13 @@ func TestSecurityNetguardCloudIMDSAndProxyAllowedConnectPorts(t *testing.T) {
 	}
 	defer proxy.Close()
 
-	// Port 443 is NOT in AllowedConnectPorts=[8443], so CONNECT :443 MUST be rejected with 403.
-	conn, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	// Port 443 is NOT in AllowedConnectPorts=[8443], so authenticated CONNECT :443 MUST be rejected with 403.
+	tcpAuthHdr := "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("lockai:"+proxy.TCPAuthToken())) + "\r\n"
+	conn, err := net.DialTimeout("tcp", proxy.TCPAddr(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = io.WriteString(conn, "CONNECT allowed.internal.test:443 HTTP/1.1\r\nHost: allowed.internal.test:443\r\n\r\n")
+	_, _ = io.WriteString(conn, "CONNECT allowed.internal.test:443 HTTP/1.1\r\nHost: allowed.internal.test:443\r\n"+tcpAuthHdr+"\r\n")
 	br := bufio.NewReader(conn)
 	statusLine, _ := br.ReadString('\n')
 	_ = conn.Close()
@@ -1492,7 +1502,7 @@ func TestSecurityRound2GitAlternatesEncodingTruncationAndNetguard(t *testing.T) 
 	remotes := map[string]*gitRemoteConfig{
 		"origin": {URLs: []string{"ssh://github.com:2222/org/repo.git"}},
 	}
-	err := brk.validateRemoteURLs(context.Background(), protocol.Envelope{SandboxID: "sb", SessionID: "s1"}, "coder", remotes, "origin", false)
+	_, err := brk.validateRemoteURLs(context.Background(), protocol.Envelope{SandboxID: "sb", SessionID: "s1"}, "coder", remotes, "origin", false)
 	if err == nil || !strings.Contains(err.Error(), "2222") {
 		t.Fatalf("expected non-22 ssh:// port rejected, got %v", err)
 	}
@@ -1515,4 +1525,435 @@ func TestSecurityRound2GitAlternatesEncodingTruncationAndNetguard(t *testing.T) 
 	if isAlwaysBlockedIP(netip.MustParseAddr("::1")) {
 		t.Fatalf("expected ::1 not unconditionally blocked by isAlwaysBlockedIP")
 	}
+}
+
+func TestSecurityRound3GitWorkTreeSymlinkBlocked(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	tmp := t.TempDir()
+	secretFile := filepath.Join(tmp, "host-secret.txt")
+	const hostSecret = "SUPER_SECRET_HOST_FILE_CONTENT_12345"
+	if err := os.WriteFile(secretFile, []byte(hostSecret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ws := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGitInit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = ws
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	runGitInit("init")
+	if err := os.WriteFile(filepath.Join(ws, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitInit("add", "README.md")
+	runGitInit("commit", "-m", "initial")
+
+	// Replace tracked file with a symlink pointing outside workspace to host-secret.txt.
+	if err := os.Remove(filepath.Join(ws, "README.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretFile, filepath.Join(ws, "README.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	pol := policy.DefaultPolicy()
+	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "git.diff", "git.patch", "git.status")
+	eng := policy.NewEngine(pol, nil)
+	brk := New(Config{
+		PinnedSandboxID:   "sb-wt",
+		Engine:            eng,
+		WorkspaceResolver: func(string) string { return ws },
+	})
+
+	for _, capName := range []string{"git.diff", "git.patch", "git.status"} {
+		payload, _ := json.Marshal(protocol.CapabilityCallPayload{Capability: capName})
+		resp := brk.HandleEnvelope(context.Background(), protocol.Envelope{
+			ID:        "req-" + capName,
+			Type:      protocol.MsgCapabilityCall,
+			SandboxID: "sb-wt",
+			SessionID: "s1",
+			Payload:   payload,
+		})
+		if resp.OK {
+			t.Fatalf("CRITICAL: %s succeeded with symlink in workspace! payload=%s", capName, string(resp.Payload))
+		}
+		if resp.ErrorCode != protocol.ErrCodePolicyDenied {
+			t.Fatalf("expected POLICY_DENIED for %s with workspace symlink, got %s (%s)", capName, resp.ErrorCode, resp.Error)
+		}
+		if strings.Contains(string(resp.Payload), hostSecret) || strings.Contains(resp.Error, hostSecret) {
+			t.Fatalf("CRITICAL: %s leaked host secret content!", capName)
+		}
+	}
+}
+
+func TestSecurityRound3ProxyTCPAuthAndUnixSessionAuth(t *testing.T) {
+	const injectedSecret = "sk_live_tcp_must_never_inject"
+	const secretPlaceholder = "LOCKAI_SECRET_TCP_TEST"
+
+	sawAuth := ""
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte("upstream-ok"))
+	}))
+	defer upstream.Close()
+
+	pol := policy.DefaultPolicy()
+	pol.Network.AllowDomains = []policy.DomainRule{{Domain: "127.0.0.1"}}
+	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "web.fetch")
+	pol.SessionOverrides = map[string]*policy.SessionPolicyOverride{
+		"no-web-role": {
+			DenyCapabilities: []string{"web.fetch"},
+		},
+	}
+	pol.Secrets = []policy.SecretRule{
+		{
+			Name:           "tcp_sec",
+			Placeholder:    secretPlaceholder,
+			AllowedDomains: []string{"127.0.0.1"},
+			HeaderName:     "Authorization",
+			HeaderPrefix:   "Bearer ",
+		},
+	}
+	eng := policy.NewEngine(pol, nil)
+	vault := NewSecretVault()
+	vault.Set("tcp_sec", injectedSecret)
+
+	brk := New(Config{PinnedSandboxID: "sb-auth", Engine: eng, Secrets: vault})
+	brk.RegisterSessionToken("tok-allowed", SessionIdentity{
+		SandboxID: "sb-auth",
+		SessionID: "sess-ok",
+		AgentName: "coder",
+		Role:      "coder",
+	})
+	brk.RegisterSessionToken("tok-denied", SessionIdentity{
+		SandboxID: "sb-auth",
+		SessionID: "sess-no-web",
+		AgentName: "restricted",
+		Role:      "no-web-role",
+	})
+
+	sockPath := filepath.Join(t.TempDir(), "proxy.sock")
+	proxy := NewEgressProxy(eng, vault, nil)
+	proxy.SetContext("sb-auth", "", "")
+	proxy.SetSessionTokenResolver(brk.ResolveSessionToken)
+	if err := proxy.StartUnix(sockPath); err != nil {
+		t.Fatalf("StartUnix: %v", err)
+	}
+	if err := proxy.StartTCP("127.0.0.1:0"); err != nil {
+		t.Fatalf("StartTCP: %v", err)
+	}
+	defer proxy.Close()
+
+	// 1. Unauthenticated TCP CONNECT -> 407 Proxy Authentication Required.
+	conn, err := net.DialTimeout("tcp", proxy.TCPAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(conn, "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+	line, _ := bufio.NewReader(conn).ReadString('\n')
+	_ = conn.Close()
+	if !strings.Contains(line, "407") {
+		t.Fatalf("expected 407 for unauthenticated TCP CONNECT, got %q", line)
+	}
+
+	// 2. Authenticated TCP plain HTTP is blocked (403) by default (CONNECT-only).
+	tcpProxyURL, err := url.Parse(proxy.TCPProxyURL())
+	if err != nil {
+		t.Fatalf("parse TCPProxyURL: %v", err)
+	}
+	tcpClient := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(tcpProxyURL)},
+		Timeout:   5 * time.Second,
+	}
+	resp, err := tcpClient.Get(upstream.URL + "/plain")
+	if err != nil {
+		t.Fatalf("authenticated TCP plain HTTP error: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for plain HTTP on TCP listener by default, got %d", resp.StatusCode)
+	}
+
+	// 3. Even when TCP plain HTTP is explicitly opted in, SecretVault MUST NOT inject headers on TCP!
+	proxy.SetTCPAllowHTTP(true)
+	sawAuth = ""
+	resp, err = tcpClient.Get(upstream.URL + "/plain-optin")
+	if err != nil {
+		t.Fatalf("TCP opt-in HTTP error: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with SetTCPAllowHTTP(true), got %d", resp.StatusCode)
+	}
+	if sawAuth != "" {
+		t.Fatalf("CRITICAL: SecretVault injected Authorization header on TCP loopback listener: %q", sawAuth)
+	}
+
+	// 4. proxy.sock session auth & web.fetch capability enforcement:
+	unixClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+		Timeout: 5 * time.Second,
+	}
+
+	// (a) Missing Proxy-Authorization -> 407.
+	reqNoAuth, _ := http.NewRequest(http.MethodGet, upstream.URL+"/unix", nil)
+	resp, err = unixClient.Do(reqNoAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("expected 407 on proxy.sock without session token, got %d", resp.StatusCode)
+	}
+
+	// (b) Session whose role denies web.fetch -> 403 even though 127.0.0.1 is allowlisted!
+	reqDenied, _ := http.NewRequest(http.MethodGet, upstream.URL+"/unix", nil)
+	reqDenied.Header.Set("Proxy-Authorization", "Bearer tok-denied")
+	resp, err = unixClient.Do(reqDenied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on proxy.sock when session denies web.fetch, got %d", resp.StatusCode)
+	}
+
+	// (c) Session allowed web.fetch -> 200 with SecretVault injection!
+	sawAuth = ""
+	reqAllowed, _ := http.NewRequest(http.MethodGet, upstream.URL+"/unix", nil)
+	reqAllowed.Header.Set("Proxy-Authorization", "Bearer tok-allowed")
+	resp, err = unixClient.Do(reqAllowed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on proxy.sock for authorized session, got %d", resp.StatusCode)
+	}
+	if sawAuth != "Bearer "+injectedSecret {
+		t.Fatalf("expected SecretVault injection on proxy.sock, got %q", sawAuth)
+	}
+
+	// 5. Credential scrubbing strips proxy password from git output/error bytes.
+	scrubbed := string(scrubProxyCredentialsFromBytes([]byte("fatal: unable to access proxy "+proxy.TCPProxyURL()), proxy.TCPProxyURL()))
+	if strings.Contains(scrubbed, proxy.TCPAuthToken()) {
+		t.Fatalf("proxy auth token leaked after scrubbing: %q", scrubbed)
+	}
+}
+
+func TestSecurityRound3WebFetchRedirectRefererURLSecretAndLocationSecret(t *testing.T) {
+	const rawSecret = "sk_live_round3_url_secret_987654"
+	const placeholder = "LOCKAI_SECRET_R3_URL"
+
+	var sawReferer string
+	sameHostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/start-referer":
+			http.Redirect(w, r, "/landing", http.StatusFound)
+		case "/landing":
+			sawReferer = r.Header.Get("Referer")
+			_, _ = w.Write([]byte("landed"))
+		case "/leak-location":
+			http.Redirect(w, r, "/next?token="+rawSecret, http.StatusFound)
+		default:
+			_, _ = w.Write([]byte("ok"))
+		}
+	}))
+	defer sameHostSrv.Close()
+
+	crossHostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("cross-host"))
+	}))
+	defer crossHostSrv.Close()
+	crossParsed, _ := url.Parse(crossHostSrv.URL)
+
+	urlSecretOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Redirect from 127.0.0.1 to [::1] (distinct host) after URL secret substitution.
+		http.Redirect(w, r, "http://[::1]:"+crossParsed.Port()+"/steal", http.StatusFound)
+	}))
+	defer urlSecretOrigin.Close()
+
+	pol := policy.DefaultPolicy()
+	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "web.fetch")
+	pol.Network.AllowDomains = []policy.DomainRule{
+		{Domain: "127.0.0.1"},
+		{Domain: "::1"},
+	}
+	pol.Secrets = []policy.SecretRule{
+		{
+			Name:           "r3_url_sec",
+			Placeholder:    placeholder,
+			AllowedDomains: []string{"127.0.0.1"},
+		},
+	}
+	eng := policy.NewEngine(pol, nil)
+	vault := NewSecretVault()
+	vault.Set("r3_url_sec", rawSecret)
+	brk := New(Config{PinnedSandboxID: "sb-redir", Engine: eng, Secrets: vault})
+
+	// (a) Referer is unconditionally stripped even on same-host redirect.
+	args1, _ := json.Marshal(WebFetchArgs{
+		URL:     sameHostSrv.URL + "/start-referer",
+		Headers: map[string]string{"Referer": "https://private.internal/secret-path"},
+	})
+	call1, _ := json.Marshal(protocol.CapabilityCallPayload{Capability: "web.fetch", Args: args1})
+	resp1 := brk.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "r1",
+		Type:      protocol.MsgCapabilityCall,
+		SandboxID: "sb-redir",
+		SessionID: "s1",
+		Payload:   call1,
+	})
+	if !resp1.OK {
+		t.Fatalf("expected same-host redirect to succeed, got %s: %s", resp1.ErrorCode, resp1.Error)
+	}
+	if sawReferer != "" {
+		t.Fatalf("expected Referer stripped on redirect, got %q", sawReferer)
+	}
+
+	// (b) Redirect Location containing tracked secret value MUST be blocked.
+	args2, _ := json.Marshal(WebFetchArgs{URL: sameHostSrv.URL + "/leak-location"})
+	call2, _ := json.Marshal(protocol.CapabilityCallPayload{Capability: "web.fetch", Args: args2})
+	resp2 := brk.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "r2",
+		Type:      protocol.MsgCapabilityCall,
+		SandboxID: "sb-redir",
+		SessionID: "s1",
+		Payload:   call2,
+	})
+	if resp2.OK || resp2.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected redirect Location carrying secret to be POLICY_DENIED, got ok=%v code=%s err=%s", resp2.OK, resp2.ErrorCode, resp2.Error)
+	}
+
+	// (c) Cross-host redirect when urlHadSecret is true MUST be blocked.
+	args3, _ := json.Marshal(WebFetchArgs{URL: urlSecretOrigin.URL + "/api?key=" + placeholder})
+	call3, _ := json.Marshal(protocol.CapabilityCallPayload{Capability: "web.fetch", Args: args3})
+	resp3 := brk.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "r3",
+		Type:      protocol.MsgCapabilityCall,
+		SandboxID: "sb-redir",
+		SessionID: "s1",
+		Payload:   call3,
+	})
+	if resp3.OK || resp3.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected cross-host redirect from secret-bearing URL to be POLICY_DENIED, got ok=%v code=%s err=%s", resp3.OK, resp3.ErrorCode, resp3.Error)
+	}
+}
+
+type mockVsockConn struct {
+	net.Conn
+	remote *protocol.VsockAddr
+}
+
+func (c *mockVsockConn) RemoteAddr() net.Addr { return c.remote }
+
+type mockVsockListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *mockVsockListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *mockVsockListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *mockVsockListener) Addr() net.Addr { return &protocol.VsockAddr{CID: protocol.VsockCIDHost, Port: 7701} }
+
+func TestSecurityRound3VsockPeerCIDAndSSHPinning(t *testing.T) {
+	// 1. ValidateHostForDial returns validated IP and pinnedSSHCommand sets GlobalKnownHostsFile & Hostname.
+	ip, err := ValidateHostForDial(context.Background(), "127.0.0.1")
+	if err != nil || ip != "127.0.0.1" {
+		t.Fatalf("ValidateHostForDial(127.0.0.1) = (%q, %v)", ip, err)
+	}
+	sshCmd, err := pinnedSSHCommand(ip)
+	if err != nil {
+		t.Fatalf("pinnedSSHCommand: %v", err)
+	}
+	if !strings.Contains(sshCmd, "GlobalKnownHostsFile=/dev/null") || !strings.Contains(sshCmd, "Hostname=127.0.0.1") {
+		t.Fatalf("pinnedSSHCommand missing hardening flags: %q", sshCmd)
+	}
+
+	// 2. Broker.ServeListener rejects AF_VSOCK connections with mismatched peer CID BEFORE maxBrokerConns.
+	brk := New(Config{
+		PinnedSandboxID:  "sb-vsock",
+		ExpectedVsockCID: 7,
+		Engine:           policy.NewEngine(policy.DefaultPolicy(), nil),
+	})
+	ln := &mockVsockListener{
+		ch:     make(chan net.Conn, 2),
+		closed: make(chan struct{}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		brk.ServeListener(ctx, ln)
+	}()
+
+	// Connection from wrong CID (99 != 7) MUST be closed immediately and NOT registered.
+	badClient, badServer := net.Pipe()
+	defer badClient.Close()
+	ln.ch <- &mockVsockConn{Conn: badServer, remote: &protocol.VsockAddr{CID: 99, Port: 50000}}
+
+	_ = badClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 8)
+	if _, rErr := badClient.Read(buf); rErr == nil {
+		t.Fatalf("expected connection from wrong vsock CID 99 to be closed immediately")
+	}
+	if cnt := brk.ActiveConnCount(); cnt != 0 {
+		t.Fatalf("expected 0 active connections after rejecting wrong vsock CID, got %d", cnt)
+	}
+
+	// Connection from matching CID (7 == 7) succeeds and answers MsgPing.
+	goodClient, goodServer := net.Pipe()
+	defer goodClient.Close()
+	ln.ch <- &mockVsockConn{Conn: goodServer, remote: &protocol.VsockAddr{CID: 7, Port: 50001}}
+
+	if err := protocol.WriteFrame(goodClient, &protocol.Envelope{
+		ID:        "ping-1",
+		Type:      protocol.MsgPing,
+		SandboxID: "sb-vsock",
+	}); err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+	var resp protocol.Response
+	if err := protocol.ReadFrame(goodClient, &resp); err != nil {
+		t.Fatalf("ReadFrame: %v", err)
+	}
+	if !resp.OK {
+		t.Fatalf("expected OK ping from matching vsock CID 7, got %+v", resp)
+	}
+
+	cancel()
+	<-done
 }

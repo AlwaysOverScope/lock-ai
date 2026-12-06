@@ -92,10 +92,10 @@ func (w *WorkspaceManager) initLocked() error {
 	if w.StateDir == "" || w.SandboxID == "" {
 		return errors.New("workspace requires non-empty StateDir and SandboxID")
 	}
-	if err := os.MkdirAll(w.WorkspaceDir, 0o755); err != nil {
+	if err := os.MkdirAll(w.WorkspaceDir, 0o700); err != nil {
 		return fmt.Errorf("create workspace dir: %w", err)
 	}
-	if err := os.MkdirAll(w.CheckpointsDir, 0o755); err != nil {
+	if err := os.MkdirAll(w.CheckpointsDir, 0o700); err != nil {
 		return fmt.Errorf("create checkpoints dir: %w", err)
 	}
 	if w.baseline == nil {
@@ -310,7 +310,7 @@ func (w *WorkspaceManager) Checkpoint(name string) (string, error) {
 		}
 
 		if mode.IsRegular() {
-			src, err := wsRoot.Open(rel)
+			src, err := wsRoot.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 			if err != nil {
 				return err
 			}
@@ -697,12 +697,18 @@ func scanDirectory(rootDir string) (map[string]fileRecord, error) {
 	defer r.Close()
 
 	out := make(map[string]fileRecord)
+	var totalBytes int64
+	var fileCount int
 	err = fs.WalkDir(r.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if rel == "." || d.IsDir() {
 			return nil
+		}
+		fileCount++
+		if fileCount > MaxCheckpointFiles {
+			return fmt.Errorf("workspace scan exceeds max file count (%d)", MaxCheckpointFiles)
 		}
 		info, err := r.Lstat(rel)
 		if err != nil {
@@ -724,10 +730,18 @@ func scanDirectory(rootDir string) (map[string]fileRecord, error) {
 		if !mode.IsRegular() {
 			return nil
 		}
-		sum, size, err := hashFileInRoot(r, rel)
+		remaining := MaxCheckpointBytes - totalBytes
+		if remaining < 0 {
+			remaining = 0
+		}
+		sum, size, isReg, err := hashFileInRoot(r, rel, remaining)
 		if err != nil {
 			return err
 		}
+		if !isReg {
+			return nil
+		}
+		totalBytes += size
 		out[rel] = fileRecord{
 			Size:   size,
 			SHA256: sum,
@@ -737,18 +751,28 @@ func scanDirectory(rootDir string) (map[string]fileRecord, error) {
 	return out, err
 }
 
-func hashFileInRoot(r *os.Root, rel string) (string, int64, error) {
-	f, err := r.Open(rel)
+func hashFileInRoot(r *os.Root, rel string, maxBytes int64) (string, int64, bool, error) {
+	f, err := r.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 	defer f.Close()
-	h := sha256.New()
-	n, err := io.Copy(h, f)
+	fi, err := f.Stat()
 	if err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
-	return hex.EncodeToString(h.Sum(nil)), n, nil
+	if !fi.Mode().IsRegular() {
+		return "", 0, false, nil
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return "", 0, false, err
+	}
+	if n > maxBytes {
+		return "", 0, false, fmt.Errorf("workspace scan exceeds max size (%d bytes)", MaxCheckpointBytes)
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, true, nil
 }
 
 func copyFileBetweenRoots(srcRoot, dstRoot *os.Root, rel string, perm os.FileMode) error {
@@ -797,7 +821,7 @@ func copyFileBetweenRoots(srcRoot, dstRoot *os.Root, rel string, perm os.FileMod
 func clearDirContents(dir string) error {
 	r, err := os.OpenRoot(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return os.MkdirAll(dir, 0o755)
+		return os.MkdirAll(dir, 0o700)
 	}
 	if err != nil {
 		return err

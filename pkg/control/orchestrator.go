@@ -228,10 +228,11 @@ type Orchestrator struct {
 	cfg       DaemonConfig
 	startedAt time.Time
 
-	mu           sync.RWMutex
-	sandboxes    map[string]*ManagedSandbox
-	nextVsockCID uint32
-	sessions     *session.Manager
+	mu            sync.RWMutex
+	sandboxes     map[string]*ManagedSandbox
+	nextVsockCID  uint32
+	nextVsockPort uint32
+	sessions      *session.Manager
 	bus          *session.Bus
 	plugins      *requests.PluginRegistry
 	pluginSaveMu sync.Mutex
@@ -326,9 +327,10 @@ func NewOrchestrator(cfg DaemonConfig) (*Orchestrator, error) {
 	return &Orchestrator{
 		cfg:          cfg,
 		startedAt:    time.Now().UTC(),
-		sandboxes:    make(map[string]*ManagedSandbox),
-		nextVsockCID: 3,
-		sessions:     sessMgr,
+		sandboxes:     make(map[string]*ManagedSandbox),
+		nextVsockCID:  3,
+		nextVsockPort: protocol.DefaultVsockPt,
+		sessions:      sessMgr,
 		bus:          bus,
 		plugins:      plugins,
 		audit:        auditLog,
@@ -635,9 +637,19 @@ func (o *Orchestrator) CreateSandbox(ctx context.Context, req CreateSandboxReque
 		proxySocket: proxySock,
 	}
 
+	var vsockCID uint32
+	var vsockPort uint32
+	if drv.Kind() == runtime.DriverFirecracker || drv.Kind() == runtime.DriverQemu {
+		vsockCID = o.allocateVsockCID()
+	}
+	if drv.Kind() == runtime.DriverQemu {
+		vsockPort = o.allocateVsockPort()
+	}
+
 	brk := broker.New(broker.Config{
 		PinnedSandboxID:     sbID,
 		RequireSessionToken: true,
+		ExpectedVsockCID:    vsockCID,
 		Engine:              eng,
 		Requests:            reqMgr,
 		Plugins:             o.plugins,
@@ -707,7 +719,7 @@ func (o *Orchestrator) CreateSandbox(ctx context.Context, req CreateSandboxReque
 		}
 		ms.ExtraBrokerListeners = append(ms.ExtraBrokerListeners, fcLn)
 	case runtime.DriverQemu:
-		vsockLn, vsockErr := brk.ServeVsock(sbCtx, protocol.DefaultVsockPt)
+		vsockLn, vsockErr := brk.ServeVsockForCID(sbCtx, vsockPort, vsockCID)
 		if vsockErr == nil {
 			ms.ExtraBrokerListeners = append(ms.ExtraBrokerListeners, vsockLn)
 		} else if _, isRealQemu := drv.(*runtime.QemuDriver); isRealQemu {
@@ -716,20 +728,24 @@ func (o *Orchestrator) CreateSandbox(ctx context.Context, req CreateSandboxReque
 		}
 	}
 
+	proxy := broker.NewEgressProxy(eng, o.secrets, o.audit)
+	proxy.SetContext(sbID, "", "")
+	proxy.SetSessionTokenResolver(brk.ResolveSessionToken)
 	if enableProxy {
-		proxy := broker.NewEgressProxy(eng, o.secrets, o.audit)
-		proxy.SetContext(sbID, "", "")
 		if err := proxy.StartUnix(proxySock); err != nil {
 			cleanupOnErr()
 			return nil, fmt.Errorf("start sandbox egress proxy: %w", err)
 		}
-		if tcpErr := proxy.StartTCP("127.0.0.1:0"); tcpErr == nil {
-			if tcpAddr := proxy.TCPAddr(); tcpAddr != "" {
-				brk.SetProxyURL("http://" + tcpAddr)
-			}
-		}
-		ms.Proxy = proxy
 	}
+	// Always start an authenticated loopback TCP CONNECT proxy for host-side git
+	// HTTPS operations so DNS/IP pinning via SafeDialContext is enforced even
+	// when the sandbox-facing proxy.sock is disabled.
+	if tcpErr := proxy.StartTCP("127.0.0.1:0"); tcpErr == nil {
+		if tcpURL := proxy.TCPProxyURL(); tcpURL != "" {
+			brk.SetProxyURL(tcpURL)
+		}
+	}
+	ms.Proxy = proxy
 
 	cpus := req.CPUs
 	if cpus <= 0 {
@@ -749,11 +765,6 @@ func (o *Orchestrator) CreateSandbox(ctx context.Context, req CreateSandboxReque
 	maxProcesses := req.MaxProcesses
 	maxCPUSec := req.MaxCPUSec
 
-	var vsockCID uint32
-	if drv.Kind() == runtime.DriverFirecracker || drv.Kind() == runtime.DriverQemu {
-		vsockCID = o.allocateVsockCID()
-	}
-
 	spec := runtime.SandboxSpec{
 		ID:             sbID,
 		Name:           sbName,
@@ -769,6 +780,7 @@ func (o *Orchestrator) CreateSandbox(ctx context.Context, req CreateSandboxReque
 		CPUs:           cpus,
 		MemoryMB:       memMB,
 		VsockCID:       vsockCID,
+		VsockPort:      vsockPort,
 		KernelPath:     strings.TrimSpace(os.Getenv("LOCKAI_KERNEL_PATH")),
 		RootfsPath:     strings.TrimSpace(os.Getenv("LOCKAI_ROOTFS_PATH")),
 		UseLandlock:    req.UseLandlock,
@@ -1103,6 +1115,12 @@ func (o *Orchestrator) SpawnSession(ctx context.Context, sandboxID string, req S
 		}
 	}
 
+	webFetchAllowed := sb.Policy.CheckCapability(infoCopy.ID, name, role, "web.fetch").Allowed
+	disableProxy := !webFetchAllowed
+	if disableProxy {
+		specCopy.ProxySocket = ""
+	}
+
 	cmdSpec := runtime.CommandSpec{
 		Args:              cmdArgs,
 		WorkDir:           req.WorkDir,
@@ -1112,6 +1130,7 @@ func (o *Orchestrator) SpawnSession(ctx context.Context, sandboxID string, req S
 		Role:              role,
 		SessionToken:      sessionToken,
 		ReadOnlyWorkspace: readOnlyWS,
+		DisableProxy:      disableProxy,
 	}
 
 	var sess *session.Session
@@ -1359,18 +1378,52 @@ func (o *Orchestrator) AddGrant(sandboxID string, req AddGrantRequest) (policy.T
 	if actor == "" {
 		actor = "operator"
 	}
-	var ttl time.Duration
+	var exp *time.Time
 	if req.TTLSeconds > 0 {
-		ttl = time.Duration(req.TTLSeconds) * time.Second
+		t := time.Now().UTC().Add(time.Duration(req.TTLSeconds) * time.Second)
+		exp = &t
+	}
+	scope := strings.TrimSpace(req.Scope)
+	if scope == "" {
+		if strings.TrimSpace(req.SessionID) != "" {
+			scope = policy.GrantScopeSession
+		} else {
+			scope = policy.GrantScopeSandbox
+		}
 	}
 
 	switch kind {
 	case policy.GrantKindDomain:
-		return sb.Policy.AllowDomainLive(target, req.Methods, ttl, req.SessionID, actor, req.Reason), nil
+		return sb.Policy.AddGrantChecked(policy.TempGrant{
+			Kind:      policy.GrantKindDomain,
+			Target:    target,
+			Methods:   req.Methods,
+			Scope:     scope,
+			SessionID: req.SessionID,
+			GrantedBy: actor,
+			Reason:    req.Reason,
+			ExpiresAt: exp,
+		})
 	case policy.GrantKindCapability:
-		return sb.Policy.AllowCapabilityLive(target, ttl, req.SessionID, actor, req.Reason), nil
+		return sb.Policy.AddGrantChecked(policy.TempGrant{
+			Kind:      policy.GrantKindCapability,
+			Target:    target,
+			Scope:     scope,
+			SessionID: req.SessionID,
+			GrantedBy: actor,
+			Reason:    req.Reason,
+			ExpiresAt: exp,
+		})
 	case policy.GrantKindGitPush:
-		return sb.Policy.AllowGitPushLive(target, ttl, req.SessionID, actor, req.Reason), nil
+		return sb.Policy.AddGrantChecked(policy.TempGrant{
+			Kind:      policy.GrantKindGitPush,
+			Target:    target,
+			Scope:     scope,
+			SessionID: req.SessionID,
+			GrantedBy: actor,
+			Reason:    req.Reason,
+			ExpiresAt: exp,
+		})
 	default:
 		return policy.TempGrant{}, fmt.Errorf("invalid grant kind %q (expected domain, capability, or git_push)", req.Kind)
 	}
@@ -1471,6 +1524,20 @@ func (o *Orchestrator) allocateVsockCID() uint32 {
 	return cid
 }
 
+func (o *Orchestrator) allocateVsockPort() uint32 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.nextVsockPort < protocol.DefaultVsockPt {
+		o.nextVsockPort = protocol.DefaultVsockPt
+	}
+	port := o.nextVsockPort
+	o.nextVsockPort++
+	if o.nextVsockPort == runtime.DefaultFirecrackerGuestExecPort {
+		o.nextVsockPort++
+	}
+	return port
+}
+
 func (o *Orchestrator) allocateSandboxID(rawName string) string {
 	base := sanitizeID(rawName)
 	suffix := randomShortHex(4)
@@ -1531,7 +1598,12 @@ func randomShortHex(nBytes int) string {
 
 var alwaysSensitiveHostPaths = []string{
 	"/",
+	"/home",
+	"/Users",
+	"/boot",
 	"/etc",
+	"/etc/lockai",
+	"/var/lib/lockai",
 	"/proc",
 	"/sys",
 	"/dev",
@@ -1542,8 +1614,17 @@ var alwaysSensitiveHostPaths = []string{
 	"~/.aws",
 	"~/.gnupg",
 	"~/.kube",
+	"~/.docker",
 	"/var/run/docker.sock",
 	"/run/docker.sock",
+}
+
+var sensitiveHostPathSegments = map[string]bool{
+	".ssh":    true,
+	".aws":    true,
+	".gnupg":  true,
+	".kube":   true,
+	".docker": true,
 }
 
 func (o *Orchestrator) hostMountDenyPaths(policyDenyPaths []string) []string {
@@ -1610,6 +1691,12 @@ func validateHostMountSource(label, rawPath string, policyDenyPaths []string) (s
 	canon, err := canonicalizePathBestEffort(expanded)
 	if err != nil {
 		return "", fmt.Errorf("resolve %s %q: %w", label, rawPath, err)
+	}
+
+	for _, seg := range strings.Split(filepath.ToSlash(canon), "/") {
+		if sensitiveHostPathSegments[seg] {
+			return "", fmt.Errorf("%s %q contains denied sensitive path segment %q", label, rawPath, seg)
+		}
 	}
 
 	denyList := make([]string, 0, len(alwaysSensitiveHostPaths)+len(policyDenyPaths))

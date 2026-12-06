@@ -1348,7 +1348,7 @@ func (s *Server) validateHTTPUnixPluginPath(rawEndpoint string) error {
 	resolvedEP := filepath.Join(parentCanon, filepath.Base(cleanEP))
 
 	cfg := s.orch.Config()
-	allowedDirs := []string{cfg.StateDir}
+	allowedDirs := []string{filepath.Join(cfg.StateDir, "plugins")}
 	if strings.TrimSpace(cfg.PluginDir) != "" {
 		allowedDirs = append(allowedDirs, cfg.PluginDir)
 	}
@@ -1369,7 +1369,7 @@ func (s *Server) validateHTTPUnixPluginPath(rawEndpoint string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("unix plugin socket %q must reside within daemon state_dir or plugin_dir", rawEndpoint)
+	return fmt.Errorf("unix plugin socket %q must reside within plugin_dir or <state_dir>/plugins", rawEndpoint)
 }
 
 func (s *Server) validateHTTPPolicyPath(rawPath string) (string, error) {
@@ -1403,7 +1403,7 @@ func (s *Server) validateHTTPPolicyPath(rawPath string) (string, error) {
 	}
 
 	cfg := s.orch.Config()
-	allowedDirs := []string{cfg.StateDir, "/etc/lockai"}
+	allowedDirs := []string{filepath.Join(cfg.StateDir, "policies"), "/etc/lockai"}
 	if wd, wdErr := os.Getwd(); wdErr == nil && wd != "" {
 		allowedDirs = append(allowedDirs, filepath.Join(wd, "configs"))
 	}
@@ -1424,7 +1424,7 @@ func (s *Server) validateHTTPPolicyPath(rawPath string) (string, error) {
 			return resolvedPath, nil
 		}
 	}
-	return "", fmt.Errorf("policy_path %q must reside within daemon state_dir, configs, or /etc/lockai", rawPath)
+	return "", fmt.Errorf("policy_path %q must reside within <state_dir>/policies, configs, or /etc/lockai", rawPath)
 }
 
 func redactPluginManifest(m *requests.PluginManifest) *requests.PluginManifest {

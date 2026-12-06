@@ -215,6 +215,9 @@ func (d *FirecrackerDriver) Create(ctx context.Context, spec SandboxSpec) (*Sand
 	if spec.ID == "" {
 		return nil, errors.New("sandbox spec requires non-empty ID")
 	}
+	if err := validateSandboxID(spec.ID); err != nil {
+		return nil, err
+	}
 	if spec.StateDir == "" {
 		return nil, errors.New("sandbox spec requires non-empty StateDir")
 	}
@@ -250,6 +253,7 @@ func (d *FirecrackerDriver) Create(ctx context.Context, spec SandboxSpec) (*Sand
 	_ = os.Remove(cfg.Vsock.UDSPath)
 
 	fcCmd := exec.Command(d.binaryPath(), "--api-sock", cfg.APISocket)
+	fcCmd.Env = []string{"PATH=/usr/bin:/bin"}
 	logFile, err := os.OpenFile(filepath.Join(wm.RootDir, "firecracker.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err == nil {
 		fcCmd.Stdout = logFile

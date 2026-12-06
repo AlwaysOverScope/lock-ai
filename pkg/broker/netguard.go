@@ -99,47 +99,53 @@ func isPrivateOrLoopbackIP(ip netip.Addr) bool {
 
 // ValidateHostForDial validates a destination hostname or literal IP against
 // the SSRF / DNS-rebinding guard without establishing a TCP connection (used by
-// subprocesses such as host-side git.fetch / git.push).
-func ValidateHostForDial(ctx context.Context, host string) error {
+// subprocesses such as host-side git.fetch / git.push) and returns the first
+// validated canonical IP string so callers (such as ssh -o Hostname=<ip>) can
+// pin the connection and eliminate DNS-rebinding TOCTOU windows.
+func ValidateHostForDial(ctx context.Context, host string) (string, error) {
 	host = strings.TrimSpace(strings.Trim(host, "[]"))
 	if host == "" {
-		return &ssrfBlockedError{reason: "empty destination host blocked"}
+		return "", &ssrfBlockedError{reason: "empty destination host blocked"}
 	}
 	if reqIP, parseErr := netip.ParseAddr(host); parseErr == nil {
 		if reqIP.Zone() != "" {
-			return &ssrfBlockedError{reason: fmt.Sprintf("scoped IP %q blocked by SSRF guard", host)}
+			return "", &ssrfBlockedError{reason: fmt.Sprintf("scoped IP %q blocked by SSRF guard", host)}
 		}
 		unmapped := reqIP.Unmap()
 		if isAlwaysBlockedIP(unmapped) {
-			return &ssrfBlockedError{reason: fmt.Sprintf("destination IP %s is blocked by SSRF guard", unmapped)}
+			return "", &ssrfBlockedError{reason: fmt.Sprintf("destination IP %s is blocked by SSRF guard", unmapped)}
 		}
-		return nil
+		return unmapped.String(), nil
 	}
 
 	ips, err := defaultLookupIPAddr(ctx, host)
 	if err != nil {
-		return fmt.Errorf("resolve %q: %w", host, err)
+		return "", fmt.Errorf("resolve %q: %w", host, err)
 	}
 	if len(ips) == 0 {
-		return fmt.Errorf("resolve %q: no IP addresses returned", host)
+		return "", fmt.Errorf("resolve %q: no IP addresses returned", host)
 	}
+	var firstValidated netip.Addr
 	for _, ipAddr := range ips {
 		ip, ok := netip.AddrFromSlice(ipAddr.IP)
 		if !ok {
-			return &ssrfBlockedError{reason: fmt.Sprintf("host %q resolved to invalid IP %v", host, ipAddr.IP)}
+			return "", &ssrfBlockedError{reason: fmt.Sprintf("host %q resolved to invalid IP %v", host, ipAddr.IP)}
 		}
 		if ipAddr.Zone != "" {
-			return &ssrfBlockedError{reason: fmt.Sprintf("host %q resolved to scoped/link-local IP %s", host, ipAddr.String())}
+			return "", &ssrfBlockedError{reason: fmt.Sprintf("host %q resolved to scoped/link-local IP %s", host, ipAddr.String())}
 		}
 		unmapped := ip.Unmap()
 		if isAlwaysBlockedIP(unmapped) {
-			return &ssrfBlockedError{reason: fmt.Sprintf("SSRF blocked: host %q resolved to forbidden IP %s", host, unmapped)}
+			return "", &ssrfBlockedError{reason: fmt.Sprintf("SSRF blocked: host %q resolved to forbidden IP %s", host, unmapped)}
 		}
 		if isPrivateOrLoopbackIP(unmapped) {
-			return &ssrfBlockedError{reason: fmt.Sprintf("SSRF/DNS-rebinding blocked: host %q resolved to private/loopback IP %s", host, unmapped)}
+			return "", &ssrfBlockedError{reason: fmt.Sprintf("SSRF/DNS-rebinding blocked: host %q resolved to private/loopback IP %s", host, unmapped)}
+		}
+		if !firstValidated.IsValid() {
+			firstValidated = unmapped
 		}
 	}
-	return nil
+	return firstValidated.String(), nil
 }
 
 // SafeDialContext resolves address, validates every resolved IP against SSRF

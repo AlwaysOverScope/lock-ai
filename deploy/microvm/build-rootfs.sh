@@ -8,7 +8,7 @@
 #   - Static 'lockctl' binary installed at /usr/local/bin/lockctl
 #   - Rust 'locksh-guestd' PID 1 & AF_VSOCK PTY exec daemon at /usr/local/bin/locksh-guestd
 #   - Rust 'locksh-shim' pre-exec kernel enforcer (caps/seccomp/Landlock) at /usr/local/bin/locksh-shim
-#   - Minimal guest init configuring virtio-vsock broker endpoint (vsock://2:5200) and exec port (7702)
+#   - Minimal guest init configuring virtio-vsock broker endpoint (vsock://2:7701) and exec port (7702)
 #   - Dedicated non-root 'agent' user (UID 1000 / GID 1000)
 #   - ZERO networking tools, DHCP clients, DNS resolvers, or network daemons
 #   - Built using 'mkfs.ext4 -d' so no loop mounts are required
@@ -23,12 +23,13 @@ set -euo pipefail
 
 ALPINE_VERSION="${ALPINE_VERSION:-3.20.3}"
 ALPINE_ARCH="${ALPINE_ARCH:-x86_64}"
+ALPINE_SHA256="${ALPINE_SHA256:-}"
 IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-48}"
 OUTPUT_IMAGE="${OUTPUT_IMAGE:-./lockai-rootfs.ext4}"
 LOCKCTL_BIN="${LOCKCTL_BIN:-}"
 LOCKSH_GUESTD_BIN="${LOCKSH_GUESTD_BIN:-}"
 LOCKSH_SHIM_BIN="${LOCKSH_SHIM_BIN:-}"
-VSOCK_PORT="${VSOCK_PORT:-5200}"
+VSOCK_PORT="${VSOCK_PORT:-7701}"
 GUEST_EXEC_PORT="${GUEST_EXEC_PORT:-7702}"
 AGENT_UID="${AGENT_UID:-1000}"
 AGENT_GID="${AGENT_GID:-1000}"
@@ -46,6 +47,7 @@ Options:
   --output PATH           Output ext4 image path (default: ${OUTPUT_IMAGE})
   --size-mb N             Ext4 image size in MiB (default: ${IMAGE_SIZE_MB})
   --alpine-version VER    Alpine minirootfs version (default: ${ALPINE_VERSION})
+  --alpine-sha256 HASH    Expected SHA-256 checksum for Alpine minirootfs tarball (optional; otherwise verifies official .sha256)
   --arch ARCH             Target architecture: x86_64 or aarch64 (default: ${ALPINE_ARCH})
   --vsock-port PORT       Host broker virtio-vsock port (default: ${VSOCK_PORT})
   --guest-exec-port PORT  Guest exec daemon AF_VSOCK port (default: ${GUEST_EXEC_PORT})
@@ -61,6 +63,7 @@ while [[ $# -gt 0 ]]; do
     --output) OUTPUT_IMAGE="$2"; shift 2 ;;
     --size-mb) IMAGE_SIZE_MB="$2"; shift 2 ;;
     --alpine-version) ALPINE_VERSION="$2"; shift 2 ;;
+    --alpine-sha256) ALPINE_SHA256="$2"; shift 2 ;;
     --arch) ALPINE_ARCH="$2"; shift 2 ;;
     --vsock-port) VSOCK_PORT="$2"; shift 2 ;;
     --guest-exec-port) GUEST_EXEC_PORT="$2"; shift 2 ;;
@@ -79,7 +82,7 @@ die() {
 }
 
 # Check required host utilities
-for cmd in curl tar mkfs.ext4 truncate; do
+for cmd in curl tar mkfs.ext4 truncate sha256sum; do
   command -v "${cmd}" >/dev/null 2>&1 || die "Required command '${cmd}' not found."
 done
 
@@ -153,13 +156,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. Fetch Alpine minirootfs
+# 1. Fetch and verify Alpine minirootfs SHA-256
 ALPINE_BRANCH="v${ALPINE_VERSION%.*}"
 TARBALL_NAME="alpine-minirootfs-${ALPINE_VERSION}-${ALPINE_ARCH}.tar.gz"
 TARBALL_URL="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/releases/${ALPINE_ARCH}/${TARBALL_NAME}"
 
 log "Downloading ${TARBALL_URL}..."
 curl -fL --retry 3 -o "${WORK_DIR}/${TARBALL_NAME}" "${TARBALL_URL}"
+
+EXPECTED_SHA256="${ALPINE_SHA256}"
+if [[ -z "${EXPECTED_SHA256}" ]]; then
+  log "Downloading official checksum ${TARBALL_URL}.sha256..."
+  curl -fL --retry 3 -o "${WORK_DIR}/${TARBALL_NAME}.sha256" "${TARBALL_URL}.sha256"
+  EXPECTED_SHA256="$(awk '{print $1; exit}' "${WORK_DIR}/${TARBALL_NAME}.sha256")"
+fi
+[[ "${EXPECTED_SHA256}" =~ ^[0-9a-fA-F]{64}$ ]] || die "Invalid or missing SHA-256 checksum for ${TARBALL_NAME} (set --alpine-sha256 or ALPINE_SHA256)."
+log "Verifying SHA-256 checksum for ${TARBALL_NAME}..."
+printf '%s  %s\n' "${EXPECTED_SHA256}" "${WORK_DIR}/${TARBALL_NAME}" | sha256sum -c - || die "SHA-256 verification failed for ${TARBALL_NAME}"
 
 log "Extracting Alpine minirootfs..."
 tar -xzf "${WORK_DIR}/${TARBALL_NAME}" -C "${ROOTFS_DIR}"
@@ -211,7 +224,7 @@ chmod 1777 "${ROOTFS_DIR}/tmp"
 cat > "${ROOTFS_DIR}/home/agent/.profile" <<EOF
 export HOME=/home/agent
 export PATH=/usr/local/bin:/usr/bin:/bin
-export LOCKCTL_ENDPOINT=vsock://2:${VSOCK_PORT}
+export LOCKAI_BROKER=vsock://2:${VSOCK_PORT}
 export PS1='[lockai-vm \W]\$ '
 EOF
 
@@ -235,22 +248,29 @@ mount -t tmpfs -o nosuid,nodev,noexec,mode=0755,size=16M tmpfs /run 2>/dev/null 
 
 hostname lockai-microvm 2>/dev/null || true
 
-# Parse optional kernel cmdline overrides (lockai.sandbox=... lockai.session=... lockai.vsock_port=... lockai.guest_exec_port=...)
+# Parse optional kernel cmdline overrides (lockai.sandbox_id=... lockai.broker=... lockai.guest_exec_port=...)
 SANDBOX_ID="microvm"
 SESSION_ID="primary"
 AGENT_NAME="agent"
 VSOCK_PORT="${VSOCK_PORT}"
+BROKER_ENDPOINT=""
 GUEST_EXEC_PORT="${GUEST_EXEC_PORT}"
 
 for tok in \$(cat /proc/cmdline 2>/dev/null); do
   case "\$tok" in
+    lockai.sandbox_id=*)      SANDBOX_ID="\${tok#lockai.sandbox_id=}" ;;
     lockai.sandbox=*)         SANDBOX_ID="\${tok#lockai.sandbox=}" ;;
     lockai.session=*)         SESSION_ID="\${tok#lockai.session=}" ;;
     lockai.agent=*)           AGENT_NAME="\${tok#lockai.agent=}" ;;
+    lockai.broker=*)          BROKER_ENDPOINT="\${tok#lockai.broker=}" ;;
     lockai.vsock_port=*)      VSOCK_PORT="\${tok#lockai.vsock_port=}" ;;
     lockai.guest_exec_port=*) GUEST_EXEC_PORT="\${tok#lockai.guest_exec_port=}" ;;
   esac
 done
+
+if [ -z "\${BROKER_ENDPOINT}" ]; then
+  BROKER_ENDPOINT="vsock://2:\${VSOCK_PORT}"
+fi
 
 # Mount secondary virtio block device (/dev/vdb) as the ephemeral/CoW workspace if attached
 if [ -b /dev/vdb ]; then
@@ -258,12 +278,12 @@ if [ -b /dev/vdb ]; then
   chown ${AGENT_UID}:${AGENT_GID} /workspace 2>/dev/null || true
 fi
 
-export LOCKCTL_ENDPOINT="vsock://2:\${VSOCK_PORT}"
+export LOCKAI_BROKER="\${BROKER_ENDPOINT}"
 export LOCKAI_SANDBOX_ID="\${SANDBOX_ID}"
 export LOCKAI_SESSION_ID="\${SESSION_ID}"
 export LOCKAI_AGENT_NAME="\${AGENT_NAME}"
 
-echo "[lockai-guest] booted sandbox=\${SANDBOX_ID} session=\${SESSION_ID} broker=\${LOCKCTL_ENDPOINT} guestd_port=\${GUEST_EXEC_PORT}"
+echo "[lockai-guest] booted sandbox=\${SANDBOX_ID} session=\${SESSION_ID} broker=\${LOCKAI_BROKER} guestd_port=\${GUEST_EXEC_PORT}"
 echo "[lockai-guest] direct network disabled; use 'lockctl' for brokered host access."
 
 cd /workspace
@@ -272,7 +292,10 @@ cd /workspace
 exec /usr/local/bin/locksh-guestd \
   --pid1 \
   --port "\${GUEST_EXEC_PORT}" \
-  --shim /usr/local/bin/locksh-shim
+  --shim /usr/local/bin/locksh-shim \
+  --require-shim \
+  --uid "${AGENT_UID}" \
+  --gid "${AGENT_GID}"
 EOF
 chmod 0755 "${ROOTFS_DIR}/sbin/init"
 

@@ -105,10 +105,10 @@ write_files:
           udp dport { 53, 67, 68, 123 } accept
           tcp dport 53 accept
 
-          # Block RFC1918, CGNAT, and IPv6 ULA egress from the lockai broker so
-          # brokered requests can never pivot into internal LAN / Proxmox networks.
-          meta skuid "lockai" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject
-          meta skuid "lockai" ip6 daddr fc00::/7 reject
+          # Block RFC1918, CGNAT, benchmarking, NAT64, 6to4, site-local, and IPv6 ULA egress
+          # from the lockai broker so brokered requests can never pivot into internal LAN / Proxmox networks.
+          meta skuid "lockai" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 198.18.0.0/15 } reject
+          meta skuid "lockai" ip6 daddr { fc00::/7, 64:ff9b::/96, 64:ff9b:1::/48, 2002::/16, fec0::/10 } reject
 
           # Allow trusted host broker ('lockai' user) and root (apt/system updates) HTTPS egress.
           # Domain-level allowlisting & secret masking are enforced inside the lock-ai broker.
@@ -124,12 +124,20 @@ write_files:
       #!/usr/bin/env bash
       set -euo pipefail
       FC_VERSION="${1:-v1.10.1}"
+      FC_SHA256="${FC_SHA256:-}"
       ARCH="$(uname -m)"
       TMP_DIR="$(mktemp -d)"
       trap 'rm -rf "${TMP_DIR}"' EXIT
-      URL="https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VERSION}/firecracker-${FC_VERSION}-${ARCH}.tgz"
-      curl -fL "${URL}" -o "${TMP_DIR}/fc.tgz"
-      tar -xzf "${TMP_DIR}/fc.tgz" -C "${TMP_DIR}"
+      ARCHIVE="firecracker-${FC_VERSION}-${ARCH}.tgz"
+      URL="https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VERSION}/${ARCHIVE}"
+      curl -fL "${URL}" -o "${TMP_DIR}/${ARCHIVE}"
+      if [[ -z "${FC_SHA256}" ]]; then
+        curl -fL "${URL}.sha256.txt" -o "${TMP_DIR}/${ARCHIVE}.sha256.txt"
+        FC_SHA256="$(awk '{print $1; exit}' "${TMP_DIR}/${ARCHIVE}.sha256.txt")"
+      fi
+      [[ "${FC_SHA256}" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "Missing/invalid Firecracker SHA-256 checksum" >&2; exit 1; }
+      printf '%s  %s\n' "${FC_SHA256}" "${TMP_DIR}/${ARCHIVE}" | sha256sum -c -
+      tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
       install -m 0755 "${TMP_DIR}/release-${FC_VERSION}-${ARCH}/firecracker-${FC_VERSION}-${ARCH}" /usr/local/bin/firecracker
       install -m 0755 "${TMP_DIR}/release-${FC_VERSION}-${ARCH}/jailer-${FC_VERSION}-${ARCH}" /usr/local/bin/jailer
       firecracker --version
@@ -186,6 +194,7 @@ write_files:
       DeviceAllow=/dev/kvm rw
       DeviceAllow=/dev/vhost-vsock rw
       DeviceAllow=/dev/null rw
+      DeviceAllow=/dev/zero rw
       DeviceAllow=/dev/urandom r
       DeviceAllow=/dev/ptmx rw
       DeviceAllow=char-pts rw
@@ -198,7 +207,8 @@ write_files:
 runcmd:
   - sysctl --system
   - modprobe vhost_vsock || true
-  - install -d -o lockai -g lockai -m 0750 /var/lib/lockai /var/lib/lockai/workspaces /var/lib/lockai/exports /var/lib/lockai/images /run/lockai /etc/lockai
+  - install -d -o lockai -g lockai -m 0700 /var/lib/lockai /var/lib/lockai/workspaces /var/lib/lockai/exports /var/lib/lockai/images /run/lockai
+  - install -d -o lockai -g lockai -m 0750 /etc/lockai
   - systemctl enable --now qemu-guest-agent
   - systemctl enable --now nftables
   - systemctl daemon-reload

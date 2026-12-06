@@ -389,7 +389,9 @@ func (d *BwrapDriver) BuildArgs(info *SandboxInfo, spec SandboxSpec, cmd Command
 	}
 
 	// Mount ONLY the sandbox broker (and optional proxy) Unix socket into /run/lockai.
-	args = appendSocketMounts(args, spec)
+	// Skip mounting proxy.sock when the session's policy denies web.fetch (DisableProxy).
+	proxyDisabled := cmd.DisableProxy || spec.ProxySocket == ""
+	args = appendSocketMounts(args, spec, proxyDisabled)
 
 	// Apply explicit read-only extra mounts if configured.
 	var mountedROTargets []string
@@ -427,7 +429,7 @@ func (d *BwrapDriver) BuildArgs(info *SandboxInfo, spec SandboxSpec, cmd Command
 	if cmd.SessionToken != "" {
 		envMap["LOCKAI_SESSION_TOKEN"] = cmd.SessionToken
 	}
-	if spec.ProxySocket != "" {
+	if !proxyDisabled && spec.ProxySocket != "" {
 		envMap["LOCKAI_PROXY_SOCK"] = "/run/lockai/proxy.sock"
 	}
 	if spec.UseLandlock {
@@ -483,7 +485,7 @@ func (d *BwrapDriver) BuildArgs(info *SandboxInfo, spec SandboxSpec, cmd Command
 				wsFlag = "--ro"
 			}
 			shimArgs = append(shimArgs,
-				"--landlock",
+				"--strict-landlock",
 				"--ro-if-exists", "/usr",
 				"--ro-if-exists", "/bin",
 				"--ro-if-exists", "/sbin",
@@ -616,18 +618,27 @@ func appendMinimalOSMounts(args []string) []string {
 	return args
 }
 
-func appendSocketMounts(args []string, spec SandboxSpec) []string {
+func appendSocketMounts(args []string, spec SandboxSpec, disableProxy bool) []string {
 	brokerPath := strings.TrimPrefix(spec.BrokerSocket, "unix://")
 	proxyPath := strings.TrimPrefix(spec.ProxySocket, "unix://")
+	if disableProxy {
+		proxyPath = ""
+	}
 
 	if brokerPath != "" {
 		brokerDir := filepath.Dir(brokerPath)
 		brokerBase := filepath.Base(brokerPath)
 		dedicatedDir := spec.StateDir != "" && isWithinDir(spec.StateDir, brokerDir)
-		proxyInSameDir := proxyPath == "" || (filepath.Dir(proxyPath) == brokerDir && filepath.Base(proxyPath) == "proxy.sock")
+		proxyInSameDir := proxyPath != "" && filepath.Dir(proxyPath) == brokerDir && filepath.Base(proxyPath) == "proxy.sock"
+		siblingProxyPresent := false
+		if proxyPath == "" {
+			if _, statErr := os.Stat(filepath.Join(brokerDir, "proxy.sock")); statErr == nil {
+				siblingProxyPresent = true
+			}
+		}
 
-		if dedicatedDir && brokerBase == "broker.sock" && proxyInSameDir {
-			_ = os.MkdirAll(brokerDir, 0o755)
+		if dedicatedDir && brokerBase == "broker.sock" && !disableProxy && !siblingProxyPresent && (proxyPath == "" || proxyInSameDir) {
+			_ = os.MkdirAll(brokerDir, 0o700)
 			// Mount read-only: Linux permits connect(2) on AF_UNIX sockets inside --ro-bind
 			// while blocking unlink/rename/create attacks (EROFS) against broker.sock.
 			args = append(args, "--ro-bind", brokerDir, "/run/lockai")
@@ -641,7 +652,7 @@ func appendSocketMounts(args []string, spec SandboxSpec) []string {
 			args = append(args, "--ro-bind", brokerPath, "/run/lockai/broker.sock")
 		}
 	}
-	if proxyPath != "" {
+	if !disableProxy && proxyPath != "" {
 		if _, err := os.Stat(proxyPath); err == nil {
 			args = append(args, "--ro-bind", proxyPath, "/run/lockai/proxy.sock")
 		}
