@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -40,6 +41,9 @@ const (
 	maxSafeGitFiles             = 50000
 	maxSafeGitBytes       int64 = 256 * 1024 * 1024 // 256 MiB
 	maxSafeGitDirDepth          = 64
+	maxSafeWorkTreeFiles        = 50000
+	maxSafeWorkTreeBytes  int64 = 256 * 1024 * 1024 // 256 MiB
+	maxSafeWorkTreeDepth        = 64
 )
 
 var (
@@ -343,6 +347,7 @@ func (b *Broker) handleWebFetch(ctx context.Context, env protocol.Envelope, role
 	if err != nil {
 		return nil, err
 	}
+	urlHadSecret := finalURL != parsed.String()
 	finalBody := args.Body
 	if b.secrets != nil && len(secretRules) > 0 {
 		finalBody = b.secrets.SubstitutePlaceholders(secretRules, finalBody)
@@ -396,12 +401,29 @@ func (b *Broker) handleWebFetch(ctx context.Context, env protocol.Envelope, role
 			if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && nextScheme == "http" {
 				return &policyRedirectError{reason: "redirect protocol downgrade from https to http blocked"}
 			}
+			// Always strip Referer across redirects so path/query secrets or sensitive paths never leak.
+			nextReq.Header.Del("Referer")
+			// Reject any redirect Location / target URL that echoes a tracked secret value.
+			if b.secrets != nil {
+				if b.secrets.ContainsSecret(nextReq.URL.String()) {
+					return &policyRedirectError{reason: "redirect target URL contains a protected secret value"}
+				}
+				if nextReq.Response != nil {
+					if rawLoc := nextReq.Response.Header.Get("Location"); rawLoc != "" && b.secrets.ContainsSecret(rawLoc) {
+						return &policyRedirectError{reason: "redirect Location header contains a protected secret value"}
+					}
+				}
+			}
 			hopDec := b.engine.CheckDomain(env.SandboxID, env.SessionID, role, nextReq.URL.Host, nextReq.Method)
 			if !hopDec.Allowed {
 				return &policyRedirectError{reason: fmt.Sprintf("redirect to %q blocked: %s", nextReq.URL.Host, hopDec.Reason)}
 			}
 			nextReq.Header.Set("Accept-Encoding", "identity")
 			if !strings.EqualFold(nextReq.URL.Hostname(), stripHostPort(lastHost)) {
+				// Block cross-host redirects when the originating URL carried a substituted secret.
+				if urlHadSecret {
+					return &policyRedirectError{reason: "cross-host redirect from secret-bearing URL blocked"}
+				}
 				// Block cross-host 307/308 redirects that would replay a secret-bearing request body.
 				if bodyHadSecret && (nextReq.Body != nil || nextReq.GetBody != nil) {
 					return &policyRedirectError{reason: "cross-host redirect with secret-bearing request body blocked"}
@@ -541,7 +563,7 @@ var gitHardenedPrefixArgs = []string{
 	"-c", "core.excludesFile=/dev/null",
 	"-c", "diff.external=",
 	"-c", "core.pager=cat",
-	"-c", "core.sshCommand=ssh -F /dev/null -o StrictHostKeyChecking=yes -o BatchMode=yes",
+	"-c", "core.sshCommand=ssh -F /dev/null -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o BatchMode=yes",
 	"-c", "core.gitProxy=",
 	"-c", "core.askPass=",
 	"-c", "credential.helper=",
@@ -1055,6 +1077,152 @@ func prepareSafeGitDir(workspace string) (string, map[string]*gitRemoteConfig, f
 	return safeGitDir, remotes, cleanup, nil
 }
 
+// prepareSafeWorkTree materializes a bounded, host-owned snapshot of workspace's
+// working tree via os.OpenRoot (copying regular files only, rejecting symlinks,
+// FIFOs, sockets, and device nodes, enforcing file-count and total-byte caps,
+// and excluding .git) so host git never dereferences a sandbox-writable work-tree.
+func prepareSafeWorkTree(workspace string) (string, func(), error) {
+	absWS, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		absWS, err = filepath.Abs(workspace)
+		if err != nil {
+			return "", nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("resolve workspace path: %v", err)}
+		}
+	}
+
+	root, err := os.OpenRoot(absWS)
+	if err != nil {
+		return "", nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("open workspace root: %v", err)}
+	}
+	defer root.Close()
+
+	safeWorkTree, err := os.MkdirTemp("", "lockai-worktree-*")
+	if err != nil {
+		return "", nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("create synthetic worktree: %v", err)}
+	}
+	cleanup := func() { _ = os.RemoveAll(safeWorkTree) }
+	if err := os.Chmod(safeWorkTree, 0o700); err != nil {
+		cleanup()
+		return "", nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("chmod synthetic worktree: %v", err)}
+	}
+
+	totalFiles := 0
+	var totalBytes int64
+
+	var copyWorkTree func(relDir, dstDir string, depth int) error
+	copyWorkTree = func(relDir, dstDir string, depth int) error {
+		if depth > maxSafeWorkTreeDepth {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: "workspace directory nesting depth exceeded"}
+		}
+		if relDir != "." {
+			if err := os.MkdirAll(dstDir, 0o700); err != nil {
+				return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("mkdir synthetic worktree dir: %v", err)}
+			}
+		}
+		dir, err := root.Open(relDir)
+		if err != nil {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open workspace dir %q blocked: %v", filepath.ToSlash(relDir), err)}
+		}
+		dirInfo, statErr := dir.Stat()
+		if statErr != nil || !dirInfo.IsDir() {
+			_ = dir.Close()
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("workspace path %q must be a real directory", filepath.ToSlash(relDir))}
+		}
+		entries, readErr := dir.ReadDir(-1)
+		_ = dir.Close()
+		if readErr != nil {
+			return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("readdir workspace %q: %v", filepath.ToSlash(relDir), readErr)}
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, entry := range entries {
+			name := entry.Name()
+			if relDir == "." && name == ".git" {
+				continue
+			}
+			childRel := name
+			if relDir != "." {
+				childRel = filepath.Join(relDir, name)
+			}
+			childSlash := filepath.ToSlash(childRel)
+
+			linfo, err := root.Lstat(childRel)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("stat %q blocked: %v", childSlash, err)}
+			}
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("symlink %q in workspace is blocked for host git", childSlash)}
+			}
+			if linfo.IsDir() {
+				if err := copyWorkTree(childRel, filepath.Join(dstDir, name), depth+1); err != nil {
+					return err
+				}
+				continue
+			}
+			if !linfo.Mode().IsRegular() {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("non-regular file %q in workspace is blocked for host git", childSlash)}
+			}
+			if totalFiles+1 > maxSafeWorkTreeFiles {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("workspace exceeds maximum file count (%d)", maxSafeWorkTreeFiles)}
+			}
+
+			in, err := root.Open(childRel)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open %q blocked: %v", childSlash, err)}
+			}
+			fi, fstatErr := in.Stat()
+			if fstatErr != nil {
+				_ = in.Close()
+				return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("fstat %q: %v", childSlash, fstatErr)}
+			}
+			if !fi.Mode().IsRegular() {
+				_ = in.Close()
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("non-regular file %q in workspace is blocked for host git", childSlash)}
+			}
+
+			perm := os.FileMode(0o600)
+			if fi.Mode()&0o100 != 0 {
+				perm = 0o700
+			}
+			out, err := os.OpenFile(filepath.Join(dstDir, name), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+			if err != nil {
+				_ = in.Close()
+				return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("create synthetic worktree file %q: %v", childSlash, err)}
+			}
+			remaining := maxSafeWorkTreeBytes - totalBytes
+			if remaining < 0 {
+				remaining = 0
+			}
+			n, copyErr := io.Copy(out, io.LimitReader(in, remaining+1))
+			_ = in.Close()
+			closeErr := out.Close()
+			if copyErr != nil {
+				return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("copy %q: %v", childSlash, copyErr)}
+			}
+			if closeErr != nil {
+				return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("close synthetic worktree file %q: %v", childSlash, closeErr)}
+			}
+			if n > remaining {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("workspace exceeds maximum allowed size (%d bytes)", maxSafeWorkTreeBytes)}
+			}
+			totalFiles++
+			totalBytes += n
+		}
+		return nil
+	}
+
+	if err := copyWorkTree(".", safeWorkTree, 0); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return safeWorkTree, cleanup, nil
+}
+
 // validateGitWorkspace verifies workspace/.git and returns the parsed remotes map
 // without leaving a synthetic gitdir on disk.
 func validateGitWorkspace(workspace string) (map[string]*gitRemoteConfig, error) {
@@ -1365,44 +1533,45 @@ func (b *Broker) validateRemoteURLs(
 	remotes map[string]*gitRemoteConfig,
 	remote string,
 	checkPush bool,
-) error {
+) (string, error) {
 	rc, ok := remotes[remote]
 	if !ok || (len(rc.URLs) == 0 && len(rc.PushURLs) == 0) {
-		return &capError{code: protocol.ErrCodeInvalidArgs, msg: fmt.Sprintf("git remote %q is not configured in .git/config", remote)}
+		return "", &capError{code: protocol.ErrCodeInvalidArgs, msg: fmt.Sprintf("git remote %q is not configured in .git/config", remote)}
 	}
 	urlsToCheck := rc.URLs
 	if checkPush && len(rc.PushURLs) > 0 {
 		urlsToCheck = append(append([]string(nil), rc.URLs...), rc.PushURLs...)
 	}
 	if len(urlsToCheck) == 0 {
-		return &capError{code: protocol.ErrCodeInvalidArgs, msg: fmt.Sprintf("git remote %q has no configured URL", remote)}
+		return "", &capError{code: protocol.ErrCodeInvalidArgs, msg: fmt.Sprintf("git remote %q has no configured URL", remote)}
 	}
 	method := http.MethodGet
 	if checkPush {
 		method = http.MethodPost
 	}
+	var sshPinnedIP string
 	for _, u := range urlsToCheck {
 		trimmed := strings.TrimSpace(u)
 		lower := strings.ToLower(trimmed)
 		if !(strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "ssh://")) {
-			return &capError{
+			return "", &capError{
 				code: protocol.ErrCodePolicyDenied,
 				msg:  fmt.Sprintf("git remote %q URL %q must use https:// or ssh:// protocol", remote, trimmed),
 			}
 		}
 		if strings.ContainsAny(trimmed, " \t\r\n\x00") {
-			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q URL contains invalid whitespace", remote)}
+			return "", &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q URL contains invalid whitespace", remote)}
 		}
 		parsed, err := url.Parse(trimmed)
 		if err != nil || parsed.Hostname() == "" {
-			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q has invalid URL %q", remote, trimmed)}
+			return "", &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q has invalid URL %q", remote, trimmed)}
 		}
 		if parsed.User != nil {
-			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q URL must not embed userinfo credentials", remote)}
+			return "", &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q URL must not embed userinfo credentials", remote)}
 		}
 		if strings.EqualFold(parsed.Scheme, "ssh") {
 			if p := parsed.Port(); p != "" && p != "22" {
-				return &capError{
+				return "", &capError{
 					code: protocol.ErrCodePolicyDenied,
 					msg:  fmt.Sprintf("git remote %q ssh:// port %q is blocked (only default port 22 allowed)", remote, p),
 				}
@@ -1414,17 +1583,24 @@ func (b *Broker) validateRemoteURLs(
 			if dec.RequireApproval {
 				code = protocol.ErrCodeApprovalRequired
 			}
-			return &capError{code: code, msg: dec.Reason}
+			return "", &capError{code: code, msg: dec.Reason}
 		}
-		if dialErr := ValidateHostForDial(ctx, parsed.Hostname()); dialErr != nil {
+		validatedIP, dialErr := ValidateHostForDial(ctx, parsed.Hostname())
+		if dialErr != nil {
 			var ssrfErr *ssrfBlockedError
 			if errors.As(dialErr, &ssrfErr) {
-				return &capError{code: protocol.ErrCodePolicyDenied, msg: ssrfErr.reason}
+				return "", &capError{code: protocol.ErrCodePolicyDenied, msg: ssrfErr.reason}
 			}
-			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q host check failed: %v", remote, dialErr)}
+			return "", &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q host check failed: %v", remote, dialErr)}
+		}
+		if strings.EqualFold(parsed.Scheme, "ssh") {
+			if sshPinnedIP != "" && sshPinnedIP != validatedIP {
+				return "", &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("git remote %q defines multiple distinct ssh:// targets", remote)}
+			}
+			sshPinnedIP = validatedIP
 		}
 	}
-	return nil
+	return sshPinnedIP, nil
 }
 
 // readCurrentGitBranchSafely reads .git/HEAD directly via os.OpenRoot without
@@ -1492,18 +1668,54 @@ func remoteUsesHTTPS(remotes map[string]*gitRemoteConfig, remote string, include
 	return false
 }
 
+func scrubProxyCredentialsFromBytes(data []byte, rawProxyURL string) []byte {
+	if len(data) == 0 || rawProxyURL == "" {
+		return data
+	}
+	parsed, err := url.Parse(rawProxyURL)
+	if err != nil || parsed.User == nil {
+		return data
+	}
+	out := data
+	if pass, hasPass := parsed.User.Password(); hasPass && pass != "" {
+		out = bytes.ReplaceAll(out, []byte(pass), []byte(RedactedPlaceholder))
+	}
+	if full := parsed.String(); full != "" {
+		sanitized := *parsed
+		sanitized.User = nil
+		out = bytes.ReplaceAll(out, []byte(full), []byte(sanitized.String()))
+	}
+	return out
+}
+
+func pinnedSSHCommand(validatedIP string) (string, error) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(validatedIP))
+	if err != nil {
+		return "", &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("invalid validated SSH IP %q", validatedIP)}
+	}
+	return fmt.Sprintf(
+		"ssh -F /dev/null -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o BatchMode=yes -o Hostname=%s",
+		addr.Unmap().String(),
+	), nil
+}
+
 func (b *Broker) runGit(ctx context.Context, workspace string, readOnly bool, gitArgs ...string) (*GitCommandResult, error) {
 	safeGitDir, _, cleanup, err := prepareSafeGitDir(workspace)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
-	return b.runGitWithDir(ctx, workspace, safeGitDir, readOnly, nil, gitArgs...)
+	safeWorkTree, wtCleanup, err := prepareSafeWorkTree(workspace)
+	if err != nil {
+		return nil, err
+	}
+	defer wtCleanup()
+	return b.runGitWithDir(ctx, safeWorkTree, safeGitDir, readOnly, nil, "", gitArgs...)
 }
 
-func (b *Broker) runGitWithDir(ctx context.Context, workspace, safeGitDir string, readOnly bool, extraCfgArgs []string, gitArgs ...string) (*GitCommandResult, error) {
+func (b *Broker) runGitWithDir(ctx context.Context, workTree, safeGitDir string, readOnly bool, extraCfgArgs []string, proxyURL string, gitArgs ...string) (*GitCommandResult, error) {
 	fullArgs := make([]string, 0, len(gitHardenedPrefixArgs)+len(extraCfgArgs)+len(gitArgs)+6)
-	fullArgs = append(fullArgs, "--git-dir="+safeGitDir, "--work-tree="+workspace)
+	fullArgs = append(fullArgs, "--git-dir="+safeGitDir, "--work-tree="+workTree)
 	fullArgs = append(fullArgs, gitHardenedPrefixArgs...)
 	if readOnly {
 		fullArgs = append(fullArgs, "-c", "core.sshCommand=/bin/false")
@@ -1514,7 +1726,7 @@ func (b *Broker) runGitWithDir(ctx context.Context, workspace, safeGitDir string
 	fullArgs = append(fullArgs, gitArgs...)
 
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Dir = workspace
+	cmd.Dir = workTree
 
 	pathEnv := os.Getenv("PATH")
 	if pathEnv == "" {
@@ -1573,12 +1785,16 @@ func (b *Broker) runGitWithDir(ctx context.Context, workspace, safeGitDir string
 		} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, &capError{code: protocol.ErrCodeTimeout, msg: "git command timed out"}
 		} else {
-			return nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("run git: %v", err)}
+			errMsg := string(scrubProxyCredentialsFromBytes([]byte(err.Error()), proxyURL))
+			if b.secrets != nil {
+				errMsg = b.secrets.RedactString(errMsg)
+			}
+			return nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("run git: %s", errMsg)}
 		}
 	}
 
-	outBytes := stdout.Bytes()
-	errBytes := stderr.Bytes()
+	outBytes := scrubProxyCredentialsFromBytes(stdout.Bytes(), proxyURL)
+	errBytes := scrubProxyCredentialsFromBytes(stderr.Bytes(), proxyURL)
 	if b.secrets != nil {
 		outBytes = b.secrets.Redact(outBytes)
 		errBytes = b.secrets.Redact(errBytes)
@@ -1899,7 +2115,8 @@ func (b *Broker) handleGitFetch(ctx context.Context, env protocol.Envelope, role
 		return nil, err
 	}
 	defer cleanup()
-	if err := b.validateRemoteURLs(ctx, env, role, remotes, remote, false); err != nil {
+	sshPinnedIP, err := b.validateRemoteURLs(ctx, env, role, remotes, remote, false)
+	if err != nil {
 		return nil, err
 	}
 
@@ -1916,11 +2133,38 @@ func (b *Broker) handleGitFetch(ctx context.Context, env protocol.Envelope, role
 	}
 
 	var extraCfg []string
-	if proxyURL := b.ProxyURL(); proxyURL != "" && remoteUsesHTTPS(remotes, remote, false) {
+	if sshPinnedIP != "" {
+		sshCmd, pinErr := pinnedSSHCommand(sshPinnedIP)
+		if pinErr != nil {
+			return nil, pinErr
+		}
+		extraCfg = append(extraCfg, "-c", "core.sshCommand="+sshCmd)
+	}
+	var proxyURL string
+	if remoteUsesHTTPS(remotes, remote, false) {
+		proxyURL = b.ProxyURL()
+		if proxyURL == "" {
+			// Always route host git HTTPS through an internal authenticated IP-pinning
+			// SafeDialContext proxy even when the sandbox-facing proxy.sock is disabled.
+			ep := NewEgressProxy(b.engine, b.secrets, b.audit)
+			ep.SetContext(env.SandboxID, env.SessionID, role)
+			if pErr := ep.StartTCP("127.0.0.1:0"); pErr != nil {
+				return nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("start internal git egress proxy: %v", pErr)}
+			}
+			defer ep.Close()
+			proxyURL = ep.TCPProxyURL()
+		}
 		extraCfg = append(extraCfg, "-c", "http.proxy="+proxyURL)
 	}
 
-	res, err := b.runGitWithDir(ctx, ws, safeGitDir, false, extraCfg, gitArgs...)
+	emptyWorkTree, wtErr := os.MkdirTemp("", "lockai-gitwt-*")
+	if wtErr != nil {
+		return nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("create empty worktree: %v", wtErr)}
+	}
+	defer os.RemoveAll(emptyWorkTree)
+	_ = os.Chmod(emptyWorkTree, 0o700)
+
+	res, err := b.runGitWithDir(ctx, emptyWorkTree, safeGitDir, false, extraCfg, proxyURL, gitArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -1988,7 +2232,8 @@ func (b *Broker) handleGitPush(ctx context.Context, env protocol.Envelope, role 
 		return nil, err
 	}
 	defer cleanup()
-	if err := b.validateRemoteURLs(ctx, env, role, remotes, remote, true); err != nil {
+	sshPinnedIP, err := b.validateRemoteURLs(ctx, env, role, remotes, remote, true)
+	if err != nil {
 		return nil, err
 	}
 
@@ -2003,11 +2248,36 @@ func (b *Broker) handleGitPush(ctx context.Context, env protocol.Envelope, role 
 	gitArgs = append(gitArgs, "--", remote, "refs/heads/"+branch)
 
 	var extraCfg []string
-	if proxyURL := b.ProxyURL(); proxyURL != "" && remoteUsesHTTPS(remotes, remote, true) {
+	if sshPinnedIP != "" {
+		sshCmd, pinErr := pinnedSSHCommand(sshPinnedIP)
+		if pinErr != nil {
+			return nil, pinErr
+		}
+		extraCfg = append(extraCfg, "-c", "core.sshCommand="+sshCmd)
+	}
+	var proxyURL string
+	if remoteUsesHTTPS(remotes, remote, true) {
+		proxyURL = b.ProxyURL()
+		if proxyURL == "" {
+			ep := NewEgressProxy(b.engine, b.secrets, b.audit)
+			ep.SetContext(env.SandboxID, env.SessionID, role)
+			if pErr := ep.StartTCP("127.0.0.1:0"); pErr != nil {
+				return nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("start internal git egress proxy: %v", pErr)}
+			}
+			defer ep.Close()
+			proxyURL = ep.TCPProxyURL()
+		}
 		extraCfg = append(extraCfg, "-c", "http.proxy="+proxyURL)
 	}
 
-	res, err := b.runGitWithDir(ctx, ws, safeGitDir, false, extraCfg, gitArgs...)
+	emptyWorkTree, wtErr := os.MkdirTemp("", "lockai-gitwt-*")
+	if wtErr != nil {
+		return nil, &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("create empty worktree: %v", wtErr)}
+	}
+	defer os.RemoveAll(emptyWorkTree)
+	_ = os.Chmod(emptyWorkTree, 0o700)
+
+	res, err := b.runGitWithDir(ctx, emptyWorkTree, safeGitDir, false, extraCfg, proxyURL, gitArgs...)
 	if err != nil {
 		return nil, err
 	}

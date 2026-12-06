@@ -156,7 +156,7 @@ pub fn is_safe_confined_path(dir: &str) -> bool {
 pub fn build_exec_argv(
     req: &ExecRequest,
     shim_path: &Path,
-    effective_cwd: Option<&str>,
+    _effective_cwd: Option<&str>,
 ) -> io::Result<Vec<String>> {
     if req.use_shim {
         if !is_executable(shim_path) {
@@ -175,8 +175,20 @@ pub fn build_exec_argv(
             "--deny-net".to_string(),
             "--allow-vsock".to_string(),
         ];
+        if let Some(mb) = req.max_fsize_mb.filter(|&v| v > 0) {
+            argv.push("--max-fsize-mb".to_string());
+            argv.push(mb.to_string());
+        }
+        if let Some(procs) = req.max_procs.filter(|&v| v > 0) {
+            argv.push("--max-procs".to_string());
+            argv.push(procs.to_string());
+        }
+        if let Some(sec) = req.max_cpu_sec.filter(|&v| v > 0) {
+            argv.push("--max-cpu-sec".to_string());
+            argv.push(sec.to_string());
+        }
         if req.use_landlock || req.read_only_workspace {
-            argv.push("--landlock".to_string());
+            argv.push("--strict-landlock".to_string());
             for ro in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"] {
                 argv.push("--ro-if-exists".to_string());
                 argv.push(ro.to_string());
@@ -202,19 +214,6 @@ pub fn build_exec_argv(
                     "--rw".to_string()
                 });
                 argv.push("/workspace".to_string());
-            }
-            if let Some(dir) = effective_cwd {
-                if is_safe_confined_path(dir) && Path::new(dir).exists() {
-                    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
-                    let in_workspace =
-                        canon == Path::new("/workspace") || canon.starts_with("/workspace/");
-                    if in_workspace && req.read_only_workspace {
-                        argv.push("--ro".to_string());
-                    } else {
-                        argv.push("--rw".to_string());
-                    }
-                    argv.push(canon.to_string_lossy().into_owned());
-                }
             }
         }
         argv.push("--".to_string());
@@ -727,10 +726,20 @@ mod tests {
             use_shim: true,
             use_landlock: true,
             read_only_workspace: true,
+            max_fsize_mb: Some(256),
+            max_procs: Some(64),
+            max_cpu_sec: Some(120),
             ..Default::default()
         };
         let argv = build_exec_argv(&req, Path::new("/bin/sh"), Some("/etc")).unwrap();
-        assert!(argv.contains(&"--landlock".to_string()));
+        assert!(
+            argv.contains(&"--strict-landlock".to_string()),
+            "expected --strict-landlock in argv: {:?}",
+            argv
+        );
+        assert!(argv.windows(2).any(|w| w == ["--max-fsize-mb", "256"]));
+        assert!(argv.windows(2).any(|w| w == ["--max-procs", "64"]));
+        assert!(argv.windows(2).any(|w| w == ["--max-cpu-sec", "120"]));
         assert!(
             !argv.windows(2).any(|w| w == ["--rw", "/dev"]),
             "blanket --rw /dev must not be granted: {:?}",

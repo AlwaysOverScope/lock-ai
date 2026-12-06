@@ -1050,3 +1050,93 @@ func TestSecurityRound2BwrapMountAncestorsAndEnvFiltering(t *testing.T) {
 		t.Fatalf("expected SAFE_USER_OPTION preserved in bwrap args: %s", joined)
 	}
 }
+
+func TestSecurityRound3StrictLandlockProxySkipVMMHardeningAndWorkspacePerms(t *testing.T) {
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	runDir := filepath.Join(tmp, "sb-r3", "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	brokerSock := filepath.Join(runDir, "broker.sock")
+	proxySock := filepath.Join(runDir, "proxy.sock")
+	_ = os.WriteFile(brokerSock, []byte{}, 0o600)
+	_ = os.WriteFile(proxySock, []byte{}, 0o600)
+	fakeShim := filepath.Join(tmp, "locksh-shim")
+	_ = os.WriteFile(fakeShim, []byte("#!/bin/sh\n"), 0o755)
+
+	drv := NewBwrapDriver()
+	info := &SandboxInfo{ID: "sb-r3", WorkspaceDir: ws}
+	spec := SandboxSpec{
+		ID:           "sb-r3",
+		StateDir:     tmp,
+		BrokerSocket: brokerSock,
+		ProxySocket:  proxySock,
+		ShimBinary:   fakeShim,
+		UseLandlock:  true,
+	}
+
+	// 1. UseLandlock passes --strict-landlock, and DisableProxy skips mounting proxy.sock & LOCKAI_PROXY_SOCK.
+	noProxyArgs := strings.Join(drv.BuildArgs(info, spec, CommandSpec{
+		Args:         []string{"/bin/true"},
+		DisableProxy: true,
+	}), " ")
+	if !strings.Contains(noProxyArgs, "--strict-landlock") {
+		t.Fatalf("expected --strict-landlock when UseLandlock=true, got: %s", noProxyArgs)
+	}
+	if strings.Contains(noProxyArgs, "proxy.sock") || strings.Contains(noProxyArgs, "LOCKAI_PROXY_SOCK") {
+		t.Fatalf("expected proxy.sock and LOCKAI_PROXY_SOCK omitted when DisableProxy=true, got: %s", noProxyArgs)
+	}
+	if strings.Contains(noProxyArgs, "--ro-bind "+runDir+" /run/lockai") {
+		t.Fatalf("expected whole runDir NOT bind-mounted when proxy.sock is sibling and DisableProxy=true, got: %s", noProxyArgs)
+	}
+
+	// 2. QEMU and Firecracker reject invalid sandbox IDs and QEMU rejects comma/control-char paths.
+	qm := NewQemuDriver()
+	if _, err := qm.Create(context.Background(), SandboxSpec{ID: "bad id;rm", StateDir: tmp}); err == nil {
+		t.Fatalf("expected QemuDriver.Create to reject invalid sandbox ID")
+	}
+	if _, err := qm.Create(context.Background(), SandboxSpec{
+		ID:         "sb-ok-1",
+		StateDir:   tmp,
+		KernelPath: "/tmp/vmlinux,evil=1",
+		RootfsPath: "/tmp/rootfs.ext4",
+	}); err == nil {
+		t.Fatalf("expected QemuDriver.Create to reject comma in KernelPath")
+	}
+	fc := NewFirecrackerDriver()
+	if _, err := fc.Create(context.Background(), SandboxSpec{ID: "../escape", StateDir: tmp}); err == nil {
+		t.Fatalf("expected FirecrackerDriver.Create to reject invalid sandbox ID")
+	}
+
+	// BuildArgs escapes commas and uses custom VsockPort.
+	qArgs := strings.Join(qm.BuildArgs(SandboxSpec{
+		ID:         "sb-ok-2",
+		StateDir:   tmp,
+		VsockCID:   5,
+		VsockPort:  7705,
+		KernelPath: "/tmp/vmlinux",
+		RootfsPath: "/tmp/a,b.ext4",
+	}, "/tmp/ws,dir"), " ")
+	if !strings.Contains(qArgs, "lockai.broker=vsock://2:7705") {
+		t.Fatalf("expected custom VsockPort 7705 in QEMU cmdline, got: %s", qArgs)
+	}
+	if !strings.Contains(qArgs, "file=/tmp/a,,b.ext4") || !strings.Contains(qArgs, "path=/tmp/ws,,dir") {
+		t.Fatalf("expected commas escaped in QEMU BuildArgs, got: %s", qArgs)
+	}
+
+	// 3. WorkspaceManager.Init creates workspace and checkpoints dirs with 0700 permissions.
+	wm := NewWorkspaceManager(tmp, "sb-perms")
+	if err := wm.Init(); err != nil {
+		t.Fatalf("wm.Init: %v", err)
+	}
+	for _, dir := range []string{wm.WorkspaceDir, wm.CheckpointsDir} {
+		st, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("stat %s: %v", dir, err)
+		}
+		if perm := st.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("expected 0700 permissions on %s, got %04o", dir, perm)
+		}
+	}
+}

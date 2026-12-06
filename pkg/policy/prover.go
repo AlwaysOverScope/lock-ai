@@ -61,14 +61,18 @@ var sensitiveHostPaths = []string{
 	"~",
 	"/home",
 	"/Users",
+	"/boot",
 	"/etc/shadow",
 	"/etc/sudoers",
+	"/etc/lockai",
 	"/etc",
 	"/root",
 	"~/.ssh",
 	"~/.aws",
 	"~/.gnupg",
 	"~/.kube",
+	"~/.docker",
+	"/var/lib/lockai",
 	"/var/run/docker.sock",
 	"/run/docker.sock",
 	"/run",
@@ -88,6 +92,44 @@ var broadTwoLabelTLDs = map[string]bool{
 	"com.br": true,
 	"co.in":  true,
 	"com.cn": true,
+}
+
+var commonTwoLabelSLDs = map[string]bool{
+	"ac":   true,
+	"asn":  true,
+	"biz":  true,
+	"co":   true,
+	"com":  true,
+	"ed":   true,
+	"edu":  true,
+	"firm": true,
+	"gen":  true,
+	"go":   true,
+	"gob":  true,
+	"gouv": true,
+	"gov":  true,
+	"gr":   true,
+	"gv":   true,
+	"id":   true,
+	"in":   true,
+	"ind":  true,
+	"info": true,
+	"int":  true,
+	"lg":   true,
+	"ltd":  true,
+	"me":   true,
+	"mil":  true,
+	"ne":   true,
+	"net":  true,
+	"nic":  true,
+	"nom":  true,
+	"or":   true,
+	"org":  true,
+	"plc":  true,
+	"priv": true,
+	"res":  true,
+	"sch":  true,
+	"web":  true,
 }
 
 // ProveChange statically analyzes a proposed Policy (and its diff against current)
@@ -144,6 +186,16 @@ func ProveChange(current, proposed Policy) ProofReport {
 			"network.allow_private_ips",
 			"allow_private_ips is true; permits outbound access to private/loopback IP ranges",
 		)
+	}
+	for i, port := range proposed.Network.AllowedConnectPorts {
+		if port != 443 {
+			addFinding(
+				RiskHigh,
+				"NON_443_CONNECT_PORT",
+				fmt.Sprintf("network.allowed_connect_ports[%d]", i),
+				fmt.Sprintf("allowed_connect_ports permits non-443 CONNECT tunnel port %d", port),
+			)
+		}
 	}
 
 	// 3. Domain rules (global + session overrides): wildcard checks & diff.
@@ -432,7 +484,20 @@ func isBroadWildcardDomain(dom string) bool {
 		// e.g. "*.com", "*.io", "*.org"
 		return true
 	}
-	return broadTwoLabelTLDs[rest]
+	if broadTwoLabelTLDs[rest] {
+		return true
+	}
+	parts := strings.Split(rest, ".")
+	if len(parts) == 2 {
+		sld, tld := parts[0], parts[1]
+		if len(tld) == 2 &&
+			tld[0] >= 'a' && tld[0] <= 'z' &&
+			tld[1] >= 'a' && tld[1] <= 'z' &&
+			commonTwoLabelSLDs[sld] {
+			return true
+		}
+	}
+	return false
 }
 
 func branchPushPermitted(g GitPolicy, branch string) bool {
@@ -460,10 +525,19 @@ func isSensitiveHostPath(p string) (bool, string) {
 	if trimmed == "" {
 		return false, ""
 	}
+	// Reject/flag relative host paths (e.g. "../etc/shadow", ".ssh", "./state")
+	// that could bypass absolute prefix checks or resolve ambiguously.
+	if !strings.HasPrefix(trimmed, "/") && trimmed != "~" && !strings.HasPrefix(trimmed, "~/") {
+		return true, "relative path"
+	}
 	// Normalize home-relative paths and absolute paths.
 	cleaned := trimmed
 	if strings.HasPrefix(cleaned, "~/") {
-		cleaned = "~/" + path.Clean(strings.TrimPrefix(cleaned, "~/"))
+		sub := path.Clean(strings.TrimPrefix(cleaned, "~/"))
+		if sub == ".." || strings.HasPrefix(sub, "../") {
+			return true, "path traversal"
+		}
+		cleaned = "~/" + sub
 	} else if cleaned != "~" {
 		cleaned = path.Clean(cleaned)
 	}
@@ -478,7 +552,7 @@ func isSensitiveHostPath(p string) (bool, string) {
 		if cleaned == sens || strings.HasPrefix(cleaned, sens+"/") || strings.HasPrefix(sens, cleaned+"/") {
 			return true, sens
 		}
-		// Also catch /home/<user>/.ssh or /Users/<user>/.ssh
+		// Also catch /home/<user>/.ssh or /Users/<user>/.ssh or any nested .ssh/.aws/.gnupg/.kube/.docker
 		if strings.HasPrefix(sens, "~/") {
 			suffix := strings.TrimPrefix(sens, "~") // e.g. "/.ssh"
 			if strings.HasSuffix(cleaned, suffix) || strings.Contains(cleaned, suffix+"/") {

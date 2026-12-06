@@ -40,6 +40,9 @@ type GuestExecRequest struct {
 	UseShim           bool              `json:"use_shim"`
 	UseLandlock       bool              `json:"use_landlock"`
 	ReadOnlyWorkspace bool              `json:"read_only_workspace"`
+	MaxFsizeMB        uint64            `json:"max_fsize_mb,omitempty"`
+	MaxProcs          uint64            `json:"max_procs,omitempty"`
+	MaxCPUSec         uint64            `json:"max_cpu_sec,omitempty"`
 }
 
 type hostStdinFrame struct {
@@ -378,6 +381,11 @@ func buildGuestExecRequest(info *SandboxInfo, spec SandboxSpec, cmd CommandSpec,
 		workDir = "/workspace"
 	}
 
+	brokerPort := spec.VsockPort
+	if brokerPort == 0 {
+		brokerPort = protocol.DefaultVsockPt
+	}
+
 	envMap := map[string]string{
 		"HOME":              "/workspace",
 		"PATH":              "/usr/local/bin:/usr/bin:/bin",
@@ -385,7 +393,7 @@ func buildGuestExecRequest(info *SandboxInfo, spec SandboxSpec, cmd CommandSpec,
 		"LOCKAI_SANDBOX_ID": info.ID,
 		"LOCKAI_SESSION_ID": cmd.SessionID,
 		"LOCKAI_AGENT_NAME": cmd.AgentName,
-		"LOCKAI_BROKER":     fmt.Sprintf("vsock://%d:%d", protocol.VsockCIDHost, protocol.DefaultVsockPt),
+		"LOCKAI_BROKER":     fmt.Sprintf("vsock://%d:%d", protocol.VsockCIDHost, brokerPort),
 	}
 	if cmd.Role != "" {
 		envMap["LOCKAI_ROLE"] = cmd.Role
@@ -410,6 +418,17 @@ func buildGuestExecRequest(info *SandboxInfo, spec SandboxSpec, cmd CommandSpec,
 		envMap[k] = v
 	}
 
+	var maxFsizeMB, maxProcs, maxCPUSec uint64
+	if spec.MaxFileSizeMB > 0 {
+		maxFsizeMB = uint64(spec.MaxFileSizeMB)
+	}
+	if spec.MaxProcesses >= 32 {
+		maxProcs = uint64(spec.MaxProcesses)
+	}
+	if spec.MaxCPUSec > 0 {
+		maxCPUSec = uint64(spec.MaxCPUSec)
+	}
+
 	return GuestExecRequest{
 		Cmd:               cmdArgs,
 		Cwd:               workDir,
@@ -419,5 +438,8 @@ func buildGuestExecRequest(info *SandboxInfo, spec SandboxSpec, cmd CommandSpec,
 		UseShim:           true,
 		UseLandlock:       useLandlock,
 		ReadOnlyWorkspace: cmd.ReadOnlyWorkspace,
+		MaxFsizeMB:        maxFsizeMB,
+		MaxProcs:          maxProcs,
+		MaxCPUSec:         maxCPUSec,
 	}
 }

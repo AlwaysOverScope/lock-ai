@@ -3,6 +3,10 @@ package broker
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +22,16 @@ import (
 
 	"github.com/lock-ai/lock-ai/pkg/policy"
 	"github.com/lock-ai/lock-ai/pkg/protocol"
+)
+
+type proxyListenerCtxKey struct{}
+
+type proxyListenerKind int
+
+const (
+	proxyListenerDirect proxyListenerKind = iota
+	proxyListenerUnix
+	proxyListenerTCP
 )
 
 const (
@@ -36,16 +50,20 @@ type EgressProxy struct {
 	transport   *http.Transport
 	rateLimiter *sandboxRateLimiter
 
-	mu            sync.Mutex
-	sandboxID     string
-	sessionID     string
-	role          string
-	server        *http.Server
-	listeners     []net.Listener
-	unixPaths     []string
-	activeTunnels int
-	tunnelConns   map[net.Conn]struct{}
-	closed        bool
+	mu                   sync.Mutex
+	sandboxID            string
+	sessionID            string
+	role                 string
+	tcpAuthUser          string
+	tcpAuthToken         string
+	tcpAllowHTTP         bool
+	sessionTokenResolver SessionTokenResolver
+	server               *http.Server
+	listeners            []net.Listener
+	unixPaths            []string
+	activeTunnels        int
+	tunnelConns          map[net.Conn]struct{}
+	closed               bool
 }
 
 // NewEgressProxy creates a host-side EgressProxy backed by engine, secrets, and audit.
@@ -77,6 +95,17 @@ func NewEgressProxy(engine *policy.Engine, secrets *SecretVault, audit *policy.A
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if c != nil && c.LocalAddr() != nil {
+				if _, isTCP := c.LocalAddr().(*net.TCPAddr); isTCP {
+					return context.WithValue(ctx, proxyListenerCtxKey{}, proxyListenerTCP)
+				}
+				if _, isUnix := c.LocalAddr().(*net.UnixAddr); isUnix {
+					return context.WithValue(ctx, proxyListenerCtxKey{}, proxyListenerUnix)
+				}
+			}
+			return ctx
+		},
 	}
 	return p
 }
@@ -89,6 +118,52 @@ func (p *EgressProxy) SetContext(sandboxID, sessionID, role string) {
 	p.sessionID = sessionID
 	p.role = role
 	p.mu.Unlock()
+}
+
+// SetSessionTokenResolver configures cryptographic per-session authentication
+// and session-level web.fetch capability enforcement on proxy.sock requests.
+func (p *EgressProxy) SetSessionTokenResolver(fn SessionTokenResolver) {
+	p.mu.Lock()
+	p.sessionTokenResolver = fn
+	p.mu.Unlock()
+}
+
+// SetTCPAllowHTTP explicitly opts in to plain HTTP forwarding on the authenticated
+// loopback TCP listener (which defaults to CONNECT-only tunneling for host git).
+// Note: SecretVault header and placeholder injection remain unconditionally disabled
+// on the loopback TCP listener even when plain HTTP is enabled.
+func (p *EgressProxy) SetTCPAllowHTTP(allow bool) {
+	p.mu.Lock()
+	p.tcpAllowHTTP = allow
+	p.mu.Unlock()
+}
+
+// TCPAuthToken returns the cryptographic random password required via
+// Proxy-Authorization Basic auth on the loopback TCP listener, or "" if unset.
+func (p *EgressProxy) TCPAuthToken() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tcpAuthToken
+}
+
+// TCPProxyURL returns the authenticated loopback TCP proxy URL in the form
+// "http://lockai:<token>@127.0.0.1:<port>", or "" if no TCP listener is active.
+func (p *EgressProxy) TCPProxyURL() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.tcpAuthToken == "" {
+		return ""
+	}
+	user := p.tcpAuthUser
+	if user == "" {
+		user = "lockai"
+	}
+	for _, ln := range p.listeners {
+		if _, ok := ln.Addr().(*net.TCPAddr); ok {
+			return fmt.Sprintf("http://%s:%s@%s", user, p.tcpAuthToken, ln.Addr().String())
+		}
+	}
+	return ""
 }
 
 // StartUnix binds the EgressProxy to a Unix domain socket at sockPath and begins
@@ -129,11 +204,16 @@ func (p *EgressProxy) StartUnix(sockPath string) error {
 	return nil
 }
 
-// StartTCP binds the EgressProxy to a TCP address (e.g. "127.0.0.1:0") and
-// begins serving proxy requests in a background goroutine.
+// StartTCP binds the EgressProxy to a TCP address (e.g. "127.0.0.1:0"),
+// mints a per-sandbox cryptographic Basic auth credential (32-byte hex),
+// and begins serving authenticated CONNECT proxy requests in a background goroutine.
 func (p *EgressProxy) StartTCP(addr string) error {
 	if strings.TrimSpace(addr) == "" {
 		addr = "127.0.0.1:0"
+	}
+	var rawTok [32]byte
+	if _, err := rand.Read(rawTok[:]); err != nil {
+		return fmt.Errorf("generate proxy tcp auth token: %w", err)
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -145,6 +225,10 @@ func (p *EgressProxy) StartTCP(addr string) error {
 		p.mu.Unlock()
 		_ = ln.Close()
 		return errors.New("egress proxy already closed")
+	}
+	if p.tcpAuthToken == "" {
+		p.tcpAuthUser = "lockai"
+		p.tcpAuthToken = hex.EncodeToString(rawTok[:])
 	}
 	p.listeners = append(p.listeners, ln)
 	p.mu.Unlock()
@@ -217,20 +301,149 @@ func (p *EgressProxy) Close() error {
 
 // ServeHTTP handles both HTTP forward-proxy requests and HTTPS CONNECT tunnels.
 func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodConnect {
-		p.handleConnect(w, r)
+	sandboxID, sessionID, role, isTCP, ok := p.authenticateRequest(w, r)
+	if !ok {
 		return
 	}
-	p.handleHTTP(w, r)
+	if r.Method == http.MethodConnect {
+		p.handleConnect(w, r, sandboxID, sessionID, role)
+		return
+	}
+	// SecretVault header/placeholder injection is unconditionally disabled on
+	// the loopback TCP listener.
+	p.handleHTTP(w, r, sandboxID, sessionID, role, !isTCP)
 }
 
-// requestIdentity always returns the server-pinned (sandboxID, sessionID, role),
-// strictly ignoring untrusted X-LockAI-* client headers.
-func (p *EgressProxy) requestIdentity(_ *http.Request) (sandboxID, sessionID, role string) {
+func (p *EgressProxy) authenticateRequest(w http.ResponseWriter, r *http.Request) (sandboxID, sessionID, role string, isTCP, ok bool) {
+	kind, _ := r.Context().Value(proxyListenerCtxKey{}).(proxyListenerKind)
+
 	p.mu.Lock()
-	sandboxID, sessionID, role = p.sandboxID, p.sessionID, p.role
+	sandboxID = p.sandboxID
+	sessionID = p.sessionID
+	role = p.role
+	tcpUser := p.tcpAuthUser
+	tcpTok := p.tcpAuthToken
+	tcpAllowHTTP := p.tcpAllowHTTP
+	sessResolver := p.sessionTokenResolver
 	p.mu.Unlock()
-	return sandboxID, sessionID, role
+
+	if kind == proxyListenerTCP {
+		user, pass, parsed := parseProxyBasicAuth(r.Header.Get("Proxy-Authorization"))
+		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(tcpUser)) == 1
+		passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(tcpTok)) == 1
+		if !parsed || tcpTok == "" || !userOK || !passOK {
+			p.recordAudit(policy.AuditEvent{
+				SandboxID: sandboxID,
+				SessionID: sessionID,
+				Actor:     role,
+				Action:    "proxy.auth",
+				Target:    r.Method + " " + r.Host,
+				Decision:  policy.AuditDecisionDeny,
+				Reason:    "missing or invalid TCP proxy credentials",
+			})
+			w.Header().Set("Proxy-Authenticate", `Basic realm="lock-ai"`)
+			http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
+			return "", "", "", true, false
+		}
+		if r.Method != http.MethodConnect && !tcpAllowHTTP {
+			p.recordAudit(policy.AuditEvent{
+				SandboxID: sandboxID,
+				SessionID: sessionID,
+				Actor:     role,
+				Action:    "proxy.http",
+				Target:    r.Method + " " + r.Host,
+				Decision:  policy.AuditDecisionDeny,
+				Reason:    "plain HTTP is disabled on loopback TCP egress proxy",
+			})
+			http.Error(w, "plain HTTP is disabled on loopback TCP egress proxy; use CONNECT or proxy.sock", http.StatusForbidden)
+			return "", "", "", true, false
+		}
+		return sandboxID, sessionID, role, true, true
+	}
+
+	// Unix socket (proxy.sock) or direct invocation: when a session token
+	// validator is wired (always in Orchestrator), require a valid session token
+	// via Proxy-Authorization and enforce session-level web.fetch capability
+	// BEFORE evaluating CheckDomain.
+	if sessResolver != nil {
+		rawTok := extractProxySessionToken(r.Header.Get("Proxy-Authorization"))
+		id, found := sessResolver(rawTok)
+		if !found || (sandboxID != "" && id.SandboxID != sandboxID) {
+			reason := "missing or invalid session proxy token"
+			if found && sandboxID != "" && id.SandboxID != sandboxID {
+				reason = "session proxy token sandbox mismatch"
+			}
+			p.recordAudit(policy.AuditEvent{
+				SandboxID: sandboxID,
+				SessionID: sessionID,
+				Actor:     role,
+				Action:    "proxy.auth",
+				Target:    r.Method + " " + r.Host,
+				Decision:  policy.AuditDecisionDeny,
+				Reason:    reason,
+			})
+			w.Header().Set("Proxy-Authenticate", `Basic realm="lock-ai"`)
+			http.Error(w, "proxy session authentication required", http.StatusProxyAuthRequired)
+			return "", "", "", false, false
+		}
+		sandboxID = id.SandboxID
+		sessionID = id.SessionID
+		role = id.Role
+
+		capDec := p.engine.CheckCapability(sandboxID, sessionID, role, "web.fetch")
+		if !capDec.Allowed {
+			action := "proxy.http"
+			if r.Method == http.MethodConnect {
+				action = "proxy.connect"
+			}
+			p.recordAudit(policy.AuditEvent{
+				SandboxID: sandboxID,
+				SessionID: sessionID,
+				Actor:     role,
+				Action:    action,
+				Target:    r.Method + " " + r.Host,
+				Decision:  policy.AuditDecisionDeny,
+				Reason:    capDec.Reason,
+			})
+			http.Error(w, "blocked by lock-ai policy: "+capDec.Reason, http.StatusForbidden)
+			return "", "", "", false, false
+		}
+	}
+
+	return sandboxID, sessionID, role, false, true
+}
+
+func parseProxyBasicAuth(hdr string) (user, pass string, ok bool) {
+	trimmed := strings.TrimSpace(hdr)
+	const prefix = "basic "
+	if len(trimmed) < len(prefix) || !strings.EqualFold(trimmed[:len(prefix)], prefix) {
+		return "", "", false
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(trimmed[len(prefix):]))
+	if err != nil {
+		return "", "", false
+	}
+	cs := string(raw)
+	colon := strings.IndexByte(cs, ':')
+	if colon < 0 {
+		return "", "", false
+	}
+	return cs[:colon], cs[colon+1:], true
+}
+
+func extractProxySessionToken(hdr string) string {
+	trimmed := strings.TrimSpace(hdr)
+	const bearerPrefix = "bearer "
+	if len(trimmed) > len(bearerPrefix) && strings.EqualFold(trimmed[:len(bearerPrefix)], bearerPrefix) {
+		return strings.TrimSpace(trimmed[len(bearerPrefix):])
+	}
+	if user, pass, ok := parseProxyBasicAuth(trimmed); ok {
+		if strings.TrimSpace(pass) != "" {
+			return strings.TrimSpace(pass)
+		}
+		return strings.TrimSpace(user)
+	}
+	return ""
 }
 
 func (p *EgressProxy) allowRate(sandboxID string) bool {
@@ -241,8 +454,7 @@ func (p *EgressProxy) allowRate(sandboxID string) bool {
 	return p.rateLimiter.Allow(sandboxID, limit)
 }
 
-func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
-	sandboxID, sessionID, role := p.requestIdentity(r)
+func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request, sandboxID, sessionID, role string) {
 
 	rawHost := strings.TrimSpace(r.Host)
 	rawURLHost := strings.TrimSpace(r.URL.Host)
@@ -480,8 +692,7 @@ func copyWithIdleDeadline(dst, src net.Conn, idle time.Duration) {
 	}
 }
 
-func (p *EgressProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
-	sandboxID, sessionID, role := p.requestIdentity(r)
+func (p *EgressProxy) handleHTTP(w http.ResponseWriter, r *http.Request, sandboxID, sessionID, role string, allowSecretInjection bool) {
 
 	targetURL := cloneURL(r.URL)
 	if targetURL.Scheme == "" {
@@ -537,7 +748,10 @@ func (p *EgressProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	secretRules := secretsForDecision(p.engine, targetURL.Host, dec)
+	var secretRules []policy.SecretRule
+	if allowSecretInjection {
+		secretRules = secretsForDecision(p.engine, targetURL.Host, dec)
+	}
 
 	// Read request body (bounded) so placeholders in request payloads can be substituted.
 	var reqBody []byte

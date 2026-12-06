@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -68,6 +69,22 @@ func (d *QemuDriver) Available() (bool, string) {
 	return true, fmt.Sprintf("qemu-kvm ready (%s)", bin)
 }
 
+func validateQemuPath(label, p string) error {
+	if p == "" {
+		return nil
+	}
+	for _, r := range p {
+		if r == ',' || r == 0 || r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s %q contains forbidden comma or control character", label, p)
+		}
+	}
+	return nil
+}
+
+func escapeQemuOptValue(s string) string {
+	return strings.ReplaceAll(s, ",", ",,")
+}
+
 // BuildArgs generates the hardened QEMU command line:
 //   - KVM hardware virtualization (`-enable-kvm -cpu host`)
 //   - Zero network devices (`-net none`)
@@ -86,6 +103,10 @@ func (d *QemuDriver) BuildArgs(spec SandboxSpec, workspaceDir string) []string {
 	if cid < 3 {
 		cid = 3
 	}
+	brokerPort := spec.VsockPort
+	if brokerPort == 0 {
+		brokerPort = protocol.DefaultVsockPt
+	}
 
 	qmpSock := filepath.Join(spec.StateDir, spec.ID, "qmp.sock")
 
@@ -98,7 +119,7 @@ func (d *QemuDriver) BuildArgs(spec SandboxSpec, workspaceDir string) []string {
 		"-no-reboot",
 		"-net", "none",
 		"-device", fmt.Sprintf("vhost-vsock-pci,guest-cid=%d", cid),
-		"-qmp", fmt.Sprintf("unix:%s,server,nowait", qmpSock),
+		"-qmp", fmt.Sprintf("unix:%s,server,nowait", escapeQemuOptValue(qmpSock)),
 	}
 
 	if spec.KernelPath != "" {
@@ -106,16 +127,16 @@ func (d *QemuDriver) BuildArgs(spec SandboxSpec, workspaceDir string) []string {
 			"console=ttyS0 root=/dev/vda ro lockai.sandbox_id=%s lockai.broker=vsock://%d:%d",
 			spec.ID,
 			protocol.VsockCIDHost,
-			protocol.DefaultVsockPt,
+			brokerPort,
 		)
 		args = append(args, "-kernel", spec.KernelPath, "-append", appendCmdline)
 	}
 	if spec.RootfsPath != "" {
-		args = append(args, "-drive", fmt.Sprintf("file=%s,format=raw,if=virtio,readonly=on", spec.RootfsPath))
+		args = append(args, "-drive", fmt.Sprintf("file=%s,format=raw,if=virtio,readonly=on", escapeQemuOptValue(spec.RootfsPath)))
 	}
 	if workspaceDir != "" {
 		args = append(args,
-			"-fsdev", fmt.Sprintf("local,id=ws0,path=%s,security_model=mapped-xattr", workspaceDir),
+			"-fsdev", fmt.Sprintf("local,id=ws0,path=%s,security_model=mapped-xattr", escapeQemuOptValue(workspaceDir)),
 			"-device", "virtio-9p-pci,fsdev=ws0,mount_tag=workspace",
 		)
 	}
@@ -127,8 +148,23 @@ func (d *QemuDriver) Create(ctx context.Context, spec SandboxSpec) (*SandboxInfo
 	if spec.ID == "" {
 		return nil, errors.New("sandbox spec requires non-empty ID")
 	}
+	if err := validateSandboxID(spec.ID); err != nil {
+		return nil, err
+	}
 	if spec.StateDir == "" {
 		return nil, errors.New("sandbox spec requires non-empty StateDir")
+	}
+	for _, check := range []struct {
+		label string
+		path  string
+	}{
+		{"state_dir", spec.StateDir},
+		{"kernel_path", spec.KernelPath},
+		{"rootfs_path", spec.RootfsPath},
+	} {
+		if err := validateQemuPath(check.label, check.path); err != nil {
+			return nil, err
+		}
 	}
 	if ok, reason := d.Available(); !ok {
 		return nil, fmt.Errorf("qemu driver unavailable: %s", reason)
@@ -155,11 +191,22 @@ func (d *QemuDriver) Create(ctx context.Context, spec SandboxSpec) (*SandboxInfo
 	if cid < 3 {
 		cid = 3
 	}
+	brokerPort := spec.VsockPort
+	if brokerPort == 0 {
+		brokerPort = protocol.DefaultVsockPt
+	}
 	qmpSock := filepath.Join(wm.RootDir, "qmp.sock")
+	if err := validateQemuPath("qmp_socket", qmpSock); err != nil {
+		return nil, err
+	}
+	if err := validateQemuPath("workspace_dir", wm.WorkspaceDir); err != nil {
+		return nil, err
+	}
 	_ = os.Remove(qmpSock)
 
 	args := d.BuildArgs(spec, wm.WorkspaceDir)
 	qCmd := exec.Command(d.binaryPath(), args...)
+	qCmd.Env = []string{"PATH=/usr/bin:/bin"}
 	logFile, err := os.OpenFile(filepath.Join(wm.RootDir, "qemu.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err == nil {
 		qCmd.Stdout = logFile
@@ -196,11 +243,12 @@ func (d *QemuDriver) Create(ctx context.Context, spec SandboxSpec) (*SandboxInfo
 		Driver:         DriverQemu,
 		Status:         StatusRunning,
 		WorkspaceDir:   wm.WorkspaceDir,
-		BrokerEndpoint: fmt.Sprintf("vsock://%d:%d", protocol.VsockCIDHost, protocol.DefaultVsockPt),
+		BrokerEndpoint: fmt.Sprintf("vsock://%d:%d", protocol.VsockCIDHost, brokerPort),
 		CreatedAt:      time.Now().UTC(),
 		BootDurationMs: time.Since(start).Milliseconds(),
 		PID:            qCmd.Process.Pid,
 		VsockCID:       cid,
+		VsockPort:      brokerPort,
 	}, nil
 }
 

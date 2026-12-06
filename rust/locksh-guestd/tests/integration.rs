@@ -92,6 +92,7 @@ fn test_interactive_sh_stdin_stdout_and_exit_code() {
         use_shim: false,
         use_landlock: false,
         read_only_workspace: false,
+        ..Default::default()
     };
     write_exec_request(&mut stream, &req).expect("send ExecRequest");
 
@@ -152,6 +153,7 @@ fn test_env_resize_and_signal_forwarding() {
             use_shim: false,
             use_landlock: false,
             read_only_workspace: false,
+            ..Default::default()
         };
         write_exec_request(&mut stream, &req).expect("send ExecRequest");
         write_host_frame(&mut stream, &HostFrame::Resize { cols: 110, rows: 42 })
@@ -197,6 +199,7 @@ fn test_env_resize_and_signal_forwarding() {
             use_shim: false,
             use_landlock: false,
             read_only_workspace: false,
+            ..Default::default()
         };
         write_exec_request(&mut stream, &req).expect("send ExecRequest");
 
@@ -250,6 +253,7 @@ fn test_disconnect_kills_child_process_group() {
         use_shim: false,
         use_landlock: false,
         read_only_workspace: false,
+        ..Default::default()
     };
     write_exec_request(&mut stream, &req).expect("send ExecRequest");
 
@@ -318,6 +322,7 @@ fn test_pid1_reaper_mode_preserves_exit_code_and_handles_sigterm() {
         use_shim: false,
         use_landlock: false,
         read_only_workspace: false,
+        ..Default::default()
     };
     write_exec_request(&mut stream, &req).expect("send ExecRequest");
     write_host_frame(
@@ -379,6 +384,7 @@ fn test_require_shim_fails_closed_when_shim_missing() {
         use_shim: false, // attacker attempts to bypass shim; --require-shim must override
         use_landlock: false,
         read_only_workspace: false,
+        ..Default::default()
     };
     write_exec_request(&mut stream, &req).expect("send ExecRequest");
     match try_read_guest_frame(&mut stream).expect("read guest frame") {

@@ -589,4 +589,20 @@ func TestSecurityRound2GuestExecRequestReadOnlyAndEnvFiltering(t *testing.T) {
 	if req.Env["SAFE_KEY"] != "ok" {
 		t.Fatalf("expected SAFE_KEY=ok preserved in GuestExecRequest.Env: %v", req.Env)
 	}
+
+	// Round-3 M14 & H8: verify rlimits and custom VsockPort propagation.
+	specWithLimits := SandboxSpec{
+		ID:            "sb-vm",
+		VsockPort:     7709,
+		MaxFileSizeMB: 256,
+		MaxProcesses:  64,
+		MaxCPUSec:     300,
+	}
+	reqLimits := buildGuestExecRequest(info, specWithLimits, cmd, 80, 24)
+	if reqLimits.MaxFsizeMB != 256 || reqLimits.MaxProcs != 64 || reqLimits.MaxCPUSec != 300 {
+		t.Fatalf("expected rlimits forwarded in GuestExecRequest, got %+v", reqLimits)
+	}
+	if reqLimits.Env["LOCKAI_BROKER"] != "vsock://2:7709" {
+		t.Fatalf("expected custom VsockPort 7709 in LOCKAI_BROKER, got %q", reqLimits.Env["LOCKAI_BROKER"])
+	}
 }

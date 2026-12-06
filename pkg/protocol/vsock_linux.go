@@ -4,11 +4,13 @@ package protocol
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -21,6 +23,128 @@ const (
 	VsockCIDAny    = 0xFFFFFFFF
 	DefaultVsockPt = 7701
 )
+
+// VsockAddr implements net.Addr for Linux AF_VSOCK endpoints.
+type VsockAddr struct {
+	CID  uint32
+	Port uint32
+}
+
+// Network returns "vsock".
+func (a *VsockAddr) Network() string { return "vsock" }
+
+// String formats the address as "CID:PORT".
+func (a *VsockAddr) String() string {
+	if a == nil {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d", a.CID, a.Port)
+}
+
+type vsockConn struct {
+	file   *os.File
+	local  *VsockAddr
+	remote *VsockAddr
+}
+
+func (c *vsockConn) Read(b []byte) (int, error)         { return c.file.Read(b) }
+func (c *vsockConn) Write(b []byte) (int, error)        { return c.file.Write(b) }
+func (c *vsockConn) Close() error                       { return c.file.Close() }
+func (c *vsockConn) LocalAddr() net.Addr                { return c.local }
+func (c *vsockConn) RemoteAddr() net.Addr               { return c.remote }
+func (c *vsockConn) SetDeadline(t time.Time) error      { return c.file.SetDeadline(t) }
+func (c *vsockConn) SetReadDeadline(t time.Time) error  { return c.file.SetReadDeadline(t) }
+func (c *vsockConn) SetWriteDeadline(t time.Time) error { return c.file.SetWriteDeadline(t) }
+
+type vsockListener struct {
+	file            *os.File
+	local           *VsockAddr
+	expectedPeerCID uint32
+	closed          atomic.Bool
+}
+
+func (l *vsockListener) Accept() (net.Conn, error) {
+	rawConn, err := l.file.SyscallConn()
+	if err != nil {
+		if l.closed.Load() || errors.Is(err, os.ErrClosed) {
+			return nil, net.ErrClosed
+		}
+		return nil, err
+	}
+
+	for {
+		var (
+			acceptedFD   = -1
+			acceptedPeer sockaddrVM
+			acceptErr    error
+		)
+		readErr := rawConn.Read(func(fd uintptr) bool {
+			var peer sockaddrVM
+			peerLen := uint32(unsafe.Sizeof(peer))
+			nfd, _, errno := syscall.Syscall6(
+				syscall.SYS_ACCEPT4,
+				fd,
+				uintptr(unsafe.Pointer(&peer)),
+				uintptr(unsafe.Pointer(&peerLen)),
+				uintptr(syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK),
+				0,
+				0,
+			)
+			if errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK || errno == syscall.EINTR {
+				return false
+			}
+			if errno != 0 {
+				acceptErr = errno
+				return true
+			}
+			acceptedFD = int(nfd)
+			acceptedPeer = peer
+			return true
+		})
+		if readErr != nil {
+			if l.closed.Load() || errors.Is(readErr, os.ErrClosed) {
+				return nil, net.ErrClosed
+			}
+			return nil, readErr
+		}
+		if acceptErr != nil {
+			if l.closed.Load() {
+				return nil, net.ErrClosed
+			}
+			return nil, acceptErr
+		}
+		if acceptedFD < 0 {
+			continue
+		}
+
+		// Enforce peer CID authentication before returning the connection to the broker
+		// so unauthorized guest VMs cannot impersonate another sandbox or consume maxBrokerConns.
+		if l.expectedPeerCID != 0 && l.expectedPeerCID != VsockCIDAny && acceptedPeer.CID != l.expectedPeerCID {
+			_ = syscall.Close(acceptedFD)
+			continue
+		}
+
+		cf := os.NewFile(uintptr(acceptedFD), fmt.Sprintf("vsock-conn-%d-%d", acceptedPeer.CID, acceptedPeer.Port))
+		if cf == nil {
+			_ = syscall.Close(acceptedFD)
+			continue
+		}
+		return &vsockConn{
+			file:   cf,
+			local:  l.local,
+			remote: &VsockAddr{CID: acceptedPeer.CID, Port: acceptedPeer.Port},
+		}, nil
+	}
+}
+
+func (l *vsockListener) Close() error {
+	l.closed.Store(true)
+	return l.file.Close()
+}
+
+func (l *vsockListener) Addr() net.Addr {
+	return l.local
+}
 
 // sockaddrVM matches struct sockaddr_vm in <linux/vm_sockets.h>.
 type sockaddrVM struct {
@@ -83,7 +207,15 @@ func dialVsock(addr string, _ time.Duration) (net.Conn, error) {
 
 // ListenVsock opens a native Linux AF_VSOCK stream listener for host <-> MicroVM communication.
 func ListenVsock(cid, port uint32) (net.Listener, error) {
-	fd, err := syscall.Socket(afVsock, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	return ListenVsockForCID(cid, port, 0)
+}
+
+// ListenVsockForCID opens a native Linux AF_VSOCK stream listener that enforces
+// peer CID verification on every accepted connection: when expectedPeerCID is
+// non-zero (and != VsockCIDAny), any connection whose peer.svm_cid does not
+// match expectedPeerCID is immediately closed before being returned by Accept.
+func ListenVsockForCID(cid, port, expectedPeerCID uint32) (net.Listener, error) {
+	fd, err := syscall.Socket(afVsock, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("vsock listen socket: %w", err)
 	}
@@ -107,12 +239,15 @@ func ListenVsock(cid, port uint32) (net.Listener, error) {
 		return nil, fmt.Errorf("vsock listen: %w", err)
 	}
 	f := os.NewFile(uintptr(fd), fmt.Sprintf("vsock-listen-%d-%d", cid, port))
-	defer f.Close()
-	ln, err := net.FileListener(f)
-	if err != nil {
-		return nil, fmt.Errorf("vsock FileListener: %w", err)
+	if f == nil {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("vsock open file for %d:%d failed", cid, port)
 	}
-	return ln, nil
+	return &vsockListener{
+		file:            f,
+		local:           &VsockAddr{CID: cid, Port: port},
+		expectedPeerCID: expectedPeerCID,
+	}, nil
 }
 
 // Ensure sockaddrVM endianness helper compiles cleanly on little-endian architectures.

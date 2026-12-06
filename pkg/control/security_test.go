@@ -644,3 +644,79 @@ func TestSecurityRound2HostMountsAndHTTPPolicyPath(t *testing.T) {
 		t.Fatalf("expected 403 for outside HTTP policy_path %q, got %d", outsidePolicy, resp.StatusCode)
 	}
 }
+
+func TestSecurityRound3HostMountsScopedPathsAndCheckedGrants(t *testing.T) {
+	orch, srv, _ := newTestControlServer(t, "")
+	stateDir := orch.Config().StateDir
+
+	// 1. validateHostMountSource blocks /home, /Users, /boot, /var/lib/lockai, /etc/lockai,
+	//    and any path containing .ssh, .aws, .gnupg, .kube, or .docker segments.
+	tmp := t.TempDir()
+	for _, seg := range []string{".ssh", ".aws", ".gnupg", ".kube", ".docker"} {
+		segDir := filepath.Join(tmp, "proj", seg)
+		if err := os.MkdirAll(segDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := validateHostMountSource("seed_dir", segDir, nil); err == nil {
+			t.Fatalf("expected validateHostMountSource to block path containing %q (%q)", seg, segDir)
+		}
+	}
+	for _, sens := range []string{"/home", "/home/alice/code", "/Users", "/Users/alice/code", "/boot", "/var/lib/lockai", "/etc/lockai"} {
+		if _, err := validateHostMountSource("seed_dir", sens, nil); err == nil {
+			t.Fatalf("expected validateHostMountSource to block sensitive host path %q", sens)
+		}
+	}
+
+	// 2. validateHTTPUnixPluginPath rejects root StateDir and allows <StateDir>/plugins.
+	rootSock := filepath.Join(stateDir, "root-level.sock")
+	if err := srv.validateHTTPUnixPluginPath(rootSock); err == nil {
+		t.Fatalf("expected validateHTTPUnixPluginPath to reject socket in root StateDir %q", rootSock)
+	}
+	pluginsDir := filepath.Join(stateDir, "plugins")
+	if err := os.MkdirAll(pluginsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	scopedSock := filepath.Join(pluginsDir, "ok.sock")
+	if err := srv.validateHTTPUnixPluginPath(scopedSock); err != nil {
+		t.Fatalf("expected validateHTTPUnixPluginPath to allow <StateDir>/plugins socket, got %v", err)
+	}
+
+	// 3. validateHTTPPolicyPath rejects files in root StateDir and allows <StateDir>/policies.
+	rootPol := filepath.Join(stateDir, "root-policy.yaml")
+	if err := os.WriteFile(rootPol, []byte("name: root\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.validateHTTPPolicyPath(rootPol); err == nil {
+		t.Fatalf("expected validateHTTPPolicyPath to reject policy in root StateDir %q", rootPol)
+	}
+	policiesDir := filepath.Join(stateDir, "policies")
+	if err := os.MkdirAll(policiesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	scopedPol := filepath.Join(policiesDir, "ok.yaml")
+	if err := os.WriteFile(scopedPol, []byte("name: scoped\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.validateHTTPPolicyPath(scopedPol); err != nil {
+		t.Fatalf("expected validateHTTPPolicyPath to allow <StateDir>/policies file, got %v", err)
+	}
+
+	// 4. Orchestrator.AddGrant returns error on invalid wildcard grants.
+	sbID := "sb-grant-check"
+	eng := policy.NewEngine(policy.DefaultPolicy(), orch.Audit())
+	orch.mu.Lock()
+	orch.sandboxes[sbID] = &ManagedSandbox{
+		Info:   &runtime.SandboxInfo{ID: sbID, Name: sbID},
+		Policy: eng,
+	}
+	orch.mu.Unlock()
+	if _, err := orch.AddGrant(sbID, AddGrantRequest{Kind: policy.GrantKindGitPush, Target: "origin/*"}); err == nil {
+		t.Fatalf("expected Orchestrator.AddGrant to reject wildcard git_push origin/*")
+	}
+	if _, err := orch.AddGrant(sbID, AddGrantRequest{Kind: policy.GrantKindDomain, Target: "*"}); err == nil {
+		t.Fatalf("expected Orchestrator.AddGrant to reject wildcard domain *")
+	}
+	orch.mu.Lock()
+	delete(orch.sandboxes, sbID)
+	orch.mu.Unlock()
+}

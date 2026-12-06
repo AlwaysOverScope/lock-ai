@@ -276,20 +276,23 @@ func (m *Manager) WaitForDecision(ctx context.Context, id string, timeout time.D
 	}
 }
 
-// Approve approves a pending request. For permission requests, it automatically
-// creates and activates the corresponding live TempGrant on the policy Engine.
+// Approve approves a pending request. For permission requests, it validates and
+// activates the corresponding live TempGrant via AddGrantChecked BEFORE
+// transitioning the request to StatusApproved, returning an error if the grant
+// is rejected by policy validation.
 func (m *Manager) Approve(id, actor, note string, overrideTTL time.Duration) (*AgentRequest, error) {
 	now := m.now().UTC()
 
-	m.mu.Lock()
+	m.mu.RLock()
 	req, ok := m.requests[id]
 	if !ok {
-		m.mu.Unlock()
+		m.mu.RUnlock()
 		return nil, fmt.Errorf("%w: %s", ErrRequestNotFound, id)
 	}
 	if req.Status != StatusPending {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("%w: %s is %s", ErrRequestAlreadyDecided, id, req.Status)
+		status := req.Status
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("%w: %s is %s", ErrRequestAlreadyDecided, id, status)
 	}
 
 	ttl := overrideTTL
@@ -301,22 +304,47 @@ func (m *Manager) Approve(id, actor, note string, overrideTTL time.Duration) (*A
 		t := now.Add(ttl)
 		exp = &t
 	}
-
 	reqCopyForGrant := req.Clone()
+	m.mu.RUnlock()
+
+	// Validate and apply live temporary grant via AddGrantChecked BEFORE
+	// transitioning AgentRequest.Status to StatusApproved.
+	var appliedGrants []policy.TempGrant
+	if reqCopyForGrant.Kind == protocol.RequestKindPermission && m.engine != nil && reqCopyForGrant.Target != "" {
+		var grantErr error
+		appliedGrants, grantErr = m.applyPermissionGrant(reqCopyForGrant, actor, note, ttl)
+		if grantErr != nil {
+			return nil, grantErr
+		}
+	}
+
+	m.mu.Lock()
+	req, ok = m.requests[id]
+	if !ok {
+		m.mu.Unlock()
+		for _, g := range appliedGrants {
+			if m.engine != nil && g.ID != "" {
+				m.engine.RevokeGrant(g.ID)
+			}
+		}
+		return nil, fmt.Errorf("%w: %s", ErrRequestNotFound, id)
+	}
+	if req.Status != StatusPending {
+		status := req.Status
+		m.mu.Unlock()
+		for _, g := range appliedGrants {
+			if m.engine != nil && g.ID != "" {
+				m.engine.RevokeGrant(g.ID)
+			}
+		}
+		return nil, fmt.Errorf("%w: %s is %s", ErrRequestAlreadyDecided, id, status)
+	}
+
 	req.Status = StatusApproved
 	req.Handler = actor
 	req.DecisionNote = note
 	req.UpdatedAt = now
 	req.ExpiresAt = exp
-	m.mu.Unlock()
-
-	// Apply live temporary grant on the policy engine outside Manager lock.
-	var appliedGrants []policy.TempGrant
-	if reqCopyForGrant.Kind == protocol.RequestKindPermission && m.engine != nil && reqCopyForGrant.Target != "" {
-		appliedGrants = m.applyPermissionGrant(reqCopyForGrant, actor, note, ttl)
-	}
-
-	m.mu.Lock()
 	if len(appliedGrants) > 0 {
 		if req.Metadata == nil {
 			req.Metadata = make(map[string]string)
@@ -497,10 +525,14 @@ func (m *Manager) Subscribe() (<-chan AgentRequest, func()) {
 	return ch, unsub
 }
 
-func (m *Manager) applyPermissionGrant(req *AgentRequest, actor, note string, ttl time.Duration) []policy.TempGrant {
+func (m *Manager) applyPermissionGrant(req *AgentRequest, actor, note string, ttl time.Duration) ([]policy.TempGrant, error) {
 	sessionID := req.SessionID
 	if req.Scope == policy.GrantScopeSandbox {
 		sessionID = ""
+	}
+	scope := policy.GrantScopeSandbox
+	if strings.TrimSpace(sessionID) != "" {
+		scope = policy.GrantScopeSession
 	}
 	reason := note
 	if reason == "" {
@@ -509,30 +541,84 @@ func (m *Manager) applyPermissionGrant(req *AgentRequest, actor, note string, tt
 	if reason == "" {
 		reason = "approved request " + req.ID
 	}
+	now := m.now().UTC()
+	var exp *time.Time
+	if ttl > 0 {
+		t := now.Add(ttl)
+		exp = &t
+	}
 
 	grantKind, target := classifyPermissionTarget(req.Target)
-	// Security (LCK-R2-H5): Never derive HTTP methods or git remote/branch
+	// Security (LCK-R2-H5 / LAI-R3-H5): Never derive HTTP methods or git remote/branch
 	// grant targets from untrusted agent-supplied Metadata. Agent-initiated
 	// domain grants default strictly to read-only GET/HEAD, and git push
 	// branch grants must be visibly specified in req.Target (e.g.
 	// "git_push:origin:feat/branch") so operators review the exact target.
-	var applied []policy.TempGrant
-	appendIfValid := func(g policy.TempGrant) {
-		if g.ID != "" {
-			applied = append(applied, g)
-		}
-	}
+	// Validate via AddGrantChecked and only grant git.push capability when
+	// the git_push branch grant itself succeeds.
 	switch grantKind {
 	case policy.GrantKindDomain:
-		appendIfValid(m.engine.AllowDomainLive(target, []string{"GET", "HEAD"}, ttl, sessionID, actor, reason))
+		g, err := m.engine.AddGrantChecked(policy.TempGrant{
+			Kind:      policy.GrantKindDomain,
+			Target:    target,
+			Methods:   []string{"GET", "HEAD"},
+			Scope:     scope,
+			SessionID: sessionID,
+			GrantedBy: actor,
+			Reason:    reason,
+			CreatedAt: now,
+			ExpiresAt: exp,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return []policy.TempGrant{g}, nil
 	case policy.GrantKindGitPush:
-		appendIfValid(m.engine.AllowGitPushLive(target, ttl, sessionID, actor, reason))
-		// Also grant the git.push capability so capability gate passes smoothly.
-		appendIfValid(m.engine.AllowCapabilityLive("git.push", ttl, sessionID, actor, reason))
+		g, err := m.engine.AddGrantChecked(policy.TempGrant{
+			Kind:      policy.GrantKindGitPush,
+			Target:    target,
+			Scope:     scope,
+			SessionID: sessionID,
+			GrantedBy: actor,
+			Reason:    reason,
+			CreatedAt: now,
+			ExpiresAt: exp,
+		})
+		if err != nil {
+			return nil, err
+		}
+		// Only grant git.push capability after the git_push target grant succeeded.
+		capG, capErr := m.engine.AddGrantChecked(policy.TempGrant{
+			Kind:      policy.GrantKindCapability,
+			Target:    "git.push",
+			Scope:     scope,
+			SessionID: sessionID,
+			GrantedBy: actor,
+			Reason:    reason,
+			CreatedAt: now,
+			ExpiresAt: exp,
+		})
+		if capErr != nil {
+			m.engine.RevokeGrant(g.ID)
+			return nil, capErr
+		}
+		return []policy.TempGrant{g, capG}, nil
 	default:
-		appendIfValid(m.engine.AllowCapabilityLive(target, ttl, sessionID, actor, reason))
+		g, err := m.engine.AddGrantChecked(policy.TempGrant{
+			Kind:      policy.GrantKindCapability,
+			Target:    target,
+			Scope:     scope,
+			SessionID: sessionID,
+			GrantedBy: actor,
+			Reason:    reason,
+			CreatedAt: now,
+			ExpiresAt: exp,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return []policy.TempGrant{g}, nil
 	}
-	return applied
 }
 
 var capabilityNamespaces = []string{

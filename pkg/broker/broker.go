@@ -97,6 +97,7 @@ type Config struct {
 	SocketMode           os.FileMode // Permissions for ServeUnix socket (default 0600)
 	HTTPTransport        http.RoundTripper
 	ProxyURL             string // Optional HTTP egress proxy URL used by networked git.fetch/git.push to pin DNS via SafeDialContext
+	ExpectedVsockCID     uint32 // Optional expected AF_VSOCK peer CID for QEMU MicroVM sandboxes
 }
 
 // Broker is the trusted host-side supervisor and external access gateway.
@@ -119,6 +120,7 @@ type Broker struct {
 	emitLogPath          string
 	socketMode           os.FileMode
 	httpTransport        http.RoundTripper
+	expectedVsockCID     uint32
 
 	proxyMu  sync.RWMutex
 	proxyURL string
@@ -177,6 +179,7 @@ func New(cfg Config) *Broker {
 		emitLogPath:          cfg.EmitLogPath,
 		socketMode:           mode,
 		httpTransport:        cfg.HTTPTransport,
+		expectedVsockCID:     cfg.ExpectedVsockCID,
 		proxyURL:             strings.TrimSpace(cfg.ProxyURL),
 		rateLimiter:          newSandboxRateLimiter(),
 		sessionTokens:        make(map[string]SessionIdentity),
@@ -225,6 +228,12 @@ func (b *Broker) RevokeSessionTokensForSession(sessionID string) {
 		}
 	}
 	b.tokenMu.Unlock()
+}
+
+// ResolveSessionToken validates a cryptographic session token and returns its
+// canonical SessionIdentity. Used by the broker and EgressProxy (proxy.sock).
+func (b *Broker) ResolveSessionToken(token string) (SessionIdentity, bool) {
+	return b.resolveSessionToken(token)
 }
 
 func (b *Broker) resolveSessionToken(token string) (SessionIdentity, bool) {
@@ -418,11 +427,18 @@ func (b *Broker) ServeUnix(ctx context.Context, sockPath string) (net.Listener, 
 
 // ServeVsock opens a Linux AF_VSOCK listener on port (for Firecracker / QEMU
 // MicroVM guests) and starts serving framed RPC connections until ctx is cancelled.
+// If ExpectedVsockCID was configured on the Broker, peer CID verification is enforced.
 func (b *Broker) ServeVsock(ctx context.Context, port uint32) (net.Listener, error) {
+	return b.ServeVsockForCID(ctx, port, b.expectedVsockCID)
+}
+
+// ServeVsockForCID opens a Linux AF_VSOCK listener on port enforcing that every
+// accepted connection originates from expectedPeerCID (when non-zero).
+func (b *Broker) ServeVsockForCID(ctx context.Context, port, expectedPeerCID uint32) (net.Listener, error) {
 	if port == 0 {
 		port = protocol.DefaultVsockPt
 	}
-	ln, err := protocol.ListenVsock(protocol.VsockCIDAny, port)
+	ln, err := protocol.ListenVsockForCID(protocol.VsockCIDAny, port, expectedPeerCID)
 	if err != nil {
 		return nil, fmt.Errorf("listen broker vsock port %d: %w", port, err)
 	}
@@ -460,6 +476,19 @@ func (b *Broker) ServeListener(ctx context.Context, ln net.Listener) {
 			case <-ctx.Done():
 				return
 			case <-time.After(10 * time.Millisecond):
+				continue
+			}
+		}
+		if b.expectedVsockCID != 0 && b.expectedVsockCID != protocol.VsockCIDAny {
+			if vsockAddr, ok := conn.RemoteAddr().(*protocol.VsockAddr); ok && vsockAddr != nil && vsockAddr.CID != b.expectedVsockCID {
+				b.recordAudit(policy.AuditEvent{
+					SandboxID: b.pinnedSandboxID,
+					Action:    "vsock.peer_auth",
+					Target:    vsockAddr.String(),
+					Decision:  policy.AuditDecisionDeny,
+					Reason:    fmt.Sprintf("peer vsock CID %d does not match expected sandbox CID %d", vsockAddr.CID, b.expectedVsockCID),
+				})
+				_ = conn.Close()
 				continue
 			}
 		}

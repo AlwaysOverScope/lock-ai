@@ -5,9 +5,19 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var validSandboxIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+
+func validateSandboxID(id string) error {
+	if !validSandboxIDRe.MatchString(id) {
+		return fmt.Errorf("invalid sandbox ID %q (must match ^[a-z0-9][a-z0-9-]{0,63}$)", id)
+	}
+	return nil
+}
 
 // DriverKind identifies the sandbox isolation backend.
 type DriverKind string
@@ -49,6 +59,7 @@ type SandboxSpec struct {
 	CPUs           int               `json:"cpus,omitempty"`
 	MemoryMB       int               `json:"memory_mb,omitempty"`
 	VsockCID       uint32            `json:"vsock_cid,omitempty"`
+	VsockPort      uint32            `json:"vsock_port,omitempty"`
 	KernelPath     string            `json:"kernel_path,omitempty"`
 	RootfsPath     string            `json:"rootfs_path,omitempty"`
 	UseLandlock    bool              `json:"use_landlock,omitempty"`
@@ -71,6 +82,7 @@ type SandboxInfo struct {
 	Checkpoints    []string   `json:"checkpoints,omitempty"`
 	PID            int        `json:"pid,omitempty"`
 	VsockCID       uint32     `json:"vsock_cid,omitempty"`
+	VsockPort      uint32     `json:"vsock_port,omitempty"`
 }
 
 // CommandSpec describes an agent or shell command to execute inside an existing sandbox.
@@ -83,6 +95,7 @@ type CommandSpec struct {
 	Role              string            `json:"role,omitempty"`
 	SessionToken      string            `json:"-"` // Per-session cryptographic broker auth token; never serialize to JSON
 	ReadOnlyWorkspace bool              `json:"read_only_workspace,omitempty"`
+	DisableProxy      bool              `json:"disable_proxy,omitempty"`
 }
 
 // Driver abstracts the underlying isolation mechanism (Bubblewrap, Firecracker, QEMU).

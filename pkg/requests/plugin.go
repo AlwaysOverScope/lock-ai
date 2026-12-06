@@ -39,20 +39,33 @@ var (
 // dispatches tool invocations and agent request events over HTTP, Unix sockets,
 // or external CLI binaries.
 type PluginRegistry struct {
-	mu      sync.RWMutex
-	plugins map[string]*PluginManifest
-	tools   map[string]string // canonical tool name -> plugin ID
-	client  *http.Client
+	mu             sync.RWMutex
+	plugins        map[string]*PluginManifest
+	dynamicPlugins map[string]bool   // plugin IDs registered via AllowDynamicRegister
+	tools          map[string]string // canonical tool name -> plugin ID
+	client         *http.Client
 }
 
 // NewPluginRegistry creates an empty PluginRegistry with a hardened HTTP client
 // (timeouts configured, redirects disabled to prevent AuthToken leakage).
 func NewPluginRegistry() *PluginRegistry {
 	return &PluginRegistry{
-		plugins: make(map[string]*PluginManifest),
-		tools:   make(map[string]string),
-		client:  newPluginHTTPClient(nil),
+		plugins:        make(map[string]*PluginManifest),
+		dynamicPlugins: make(map[string]bool),
+		tools:          make(map[string]string),
+		client:         newPluginHTTPClient(nil),
 	}
+}
+
+type pluginNoLoopbackCtxKey struct{}
+
+func withPluginBlockLoopback(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pluginNoLoopbackCtxKey{}, true)
+}
+
+func pluginBlocksLoopback(ctx context.Context) bool {
+	v, _ := ctx.Value(pluginNoLoopbackCtxKey{}).(bool)
+	return v
 }
 
 var (
@@ -151,11 +164,15 @@ func pluginSafeDialContext(ctx context.Context, network, addr string) (net.Conn,
 			return nil, fmt.Errorf("plugin SSRF guard: destination IP %s is blocked", unmapped)
 		}
 		// Restrict literal-IP private exemption strictly to exact loopback (127.0.0.1 / ::1)
-		// for local plugin sidecars/tests; block all RFC1918, CGNAT, and IPv6 ULA literal IPs.
-		if isPluginPrivateOrLoopbackIP(unmapped) &&
-			unmapped != netip.AddrFrom4([4]byte{127, 0, 0, 1}) &&
-			unmapped != netip.IPv6Loopback() {
-			return nil, fmt.Errorf("plugin SSRF guard: private/non-loopback IP %s is blocked", unmapped)
+		// for operator-configured local plugin sidecars/tests; block loopback entirely for
+		// dynamically registered HTTP plugins, and always block RFC1918, CGNAT, and IPv6 ULA.
+		if isPluginPrivateOrLoopbackIP(unmapped) {
+			if pluginBlocksLoopback(ctx) {
+				return nil, fmt.Errorf("plugin SSRF guard: loopback/private IP %s is blocked for dynamically registered plugins", unmapped)
+			}
+			if unmapped != netip.AddrFrom4([4]byte{127, 0, 0, 1}) && unmapped != netip.IPv6Loopback() {
+				return nil, fmt.Errorf("plugin SSRF guard: private/non-loopback IP %s is blocked", unmapped)
+			}
 		}
 		return dialer.DialContext(ctx, network, net.JoinHostPort(unmapped.String(), port))
 	}
@@ -315,8 +332,9 @@ func (r *PluginRegistry) Register(m PluginManifest) (*PluginManifest, error) {
 }
 
 // registerDynamic handles dynamic plugin registration requested by a trusted
-// plugin response. It forbids PluginKindExec and PluginKindUnix, prevents privilege
-// escalation via AllowDynamicRegister, and never overwrites an existing plugin ID or tool.
+// plugin response. It forbids PluginKindExec and PluginKindUnix, blocks loopback
+// and private HTTP endpoints, prevents privilege escalation via AllowDynamicRegister,
+// and never overwrites an existing plugin ID or tool.
 func (r *PluginRegistry) registerDynamic(m PluginManifest) (*PluginManifest, error) {
 	if m.Kind == PluginKindExec || m.Kind == PluginKindUnix {
 		return nil, fmt.Errorf("dynamic registration of %s plugins is forbidden", m.Kind)
@@ -325,8 +343,34 @@ func (r *PluginRegistry) registerDynamic(m PluginManifest) (*PluginManifest, err
 	if err != nil {
 		return nil, err
 	}
+	if cp.Kind == PluginKindHTTP {
+		parsed, err := url.Parse(cp.Endpoint)
+		if err != nil || parsed.Hostname() == "" {
+			return nil, fmt.Errorf("dynamic http plugin %q has invalid endpoint url", cp.ID)
+		}
+		host := strings.ToLower(strings.TrimSpace(strings.Trim(parsed.Hostname(), "[]")))
+		if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+			return nil, fmt.Errorf("dynamic http plugin %q must not target loopback host %q", cp.ID, host)
+		}
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+			unmapped := ip.Unmap()
+			if isPluginAlwaysBlockedIP(unmapped) || isPluginPrivateOrLoopbackIP(unmapped) {
+				return nil, fmt.Errorf("dynamic http plugin %q must not target loopback or private IP %s", cp.ID, unmapped)
+			}
+		}
+	}
 	cp.AllowDynamicRegister = false
-	return r.registerLocked(cp, false)
+	reg, err := r.registerLocked(cp, false)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	if r.dynamicPlugins == nil {
+		r.dynamicPlugins = make(map[string]bool)
+	}
+	r.dynamicPlugins[cp.ID] = true
+	r.mu.Unlock()
+	return reg, nil
 }
 
 func (r *PluginRegistry) registerLocked(cp *PluginManifest, allowOverwrite bool) (*PluginManifest, error) {
@@ -392,6 +436,7 @@ func (r *PluginRegistry) Unregister(id string) bool {
 		return false
 	}
 	delete(r.plugins, id)
+	delete(r.dynamicPlugins, id)
 	for toolKey, ownerID := range r.tools {
 		if ownerID == id {
 			delete(r.tools, toolKey)
@@ -591,7 +636,11 @@ func (r *PluginRegistry) InvokeTool(ctx context.Context, toolName string, req Pl
 	switch manifest.Kind {
 	case PluginKindHTTP:
 		url := strings.TrimRight(manifest.Endpoint, "/") + "/invoke"
-		respBytes, err = r.doHTTPPost(callCtx, r.client, url, manifest.AuthToken, body)
+		invokeCtx := callCtx
+		if r.isDynamicPlugin(manifest.ID) {
+			invokeCtx = withPluginBlockLoopback(callCtx)
+		}
+		respBytes, err = r.doHTTPPost(invokeCtx, r.client, url, manifest.AuthToken, body)
 	case PluginKindUnix:
 		respBytes, err = r.doUnixPost(callCtx, manifest.Endpoint, "/invoke", manifest.AuthToken, body)
 	case PluginKindExec:
@@ -651,7 +700,11 @@ func (r *PluginRegistry) DispatchRequestEvent(ctx context.Context, ar *AgentRequ
 		switch manifest.Kind {
 		case PluginKindHTTP:
 			url := strings.TrimRight(manifest.Endpoint, "/") + "/request"
-			respBytes, callErr = r.doHTTPPost(callCtx, r.client, url, manifest.AuthToken, body)
+			reqCtx := callCtx
+			if r.isDynamicPlugin(manifest.ID) {
+				reqCtx = withPluginBlockLoopback(callCtx)
+			}
+			respBytes, callErr = r.doHTTPPost(reqCtx, r.client, url, manifest.AuthToken, body)
 		case PluginKindUnix:
 			respBytes, callErr = r.doUnixPost(callCtx, manifest.Endpoint, "/request", manifest.AuthToken, body)
 		case PluginKindExec:
@@ -719,6 +772,13 @@ func (r *PluginRegistry) DispatchRequestEvent(ctx context.Context, ar *AgentRequ
 		return nil, "", errors.Join(errs...)
 	}
 	return nil, "", nil
+}
+
+func (r *PluginRegistry) isDynamicPlugin(id string) bool {
+	r.mu.RLock()
+	dyn := r.dynamicPlugins[id]
+	r.mu.RUnlock()
+	return dyn
 }
 
 func (r *PluginRegistry) subscribersForRequest(kind protocol.AgentRequestKind) []*PluginManifest {

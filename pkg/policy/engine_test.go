@@ -937,3 +937,52 @@ func TestSecurityRound2GrantAndProverHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestSecurityRound3GitPushSlashValidationAndProverHardening(t *testing.T) {
+	// 1. ValidateGrant rejects both remote:branch and remote/branch wildcard-only targets.
+	for _, bad := range []string{
+		"*", "**", "origin:*", "origin:**", "origin:",
+		"origin/*", "origin/**", "origin/", "*/*", "*/**", "*/main", "/main",
+	} {
+		if err := ValidateGrant(TempGrant{Kind: GrantKindGitPush, Target: bad}); err == nil {
+			t.Fatalf("expected ValidateGrant to reject git_push target %q", bad)
+		}
+	}
+	for _, good := range []string{"origin:feat/*", "origin:feat/safe", "origin/feat/safe", "feat/auth"} {
+		if err := ValidateGrant(TempGrant{Kind: GrantKindGitPush, Target: good}); err != nil {
+			t.Fatalf("expected ValidateGrant to allow git_push target %q, got %v", good, err)
+		}
+	}
+
+	base := DefaultPolicy()
+
+	// 2. Prover flags non-443 entries in network.allowed_connect_ports.
+	portPol := base.Clone()
+	portPol.Network.AllowedConnectPorts = []int{443, 8443}
+	repPort := ProveChange(base, portPol)
+	if repPort.MaxRisk != RiskHigh {
+		t.Fatalf("expected RiskHigh for non-443 allowed_connect_ports, got %s (%+v)", repPort.MaxRisk, repPort.Findings)
+	}
+
+	// 3. Prover flags relative paths and /var/lib/lockai & /etc/lockai as critical.
+	for _, badPath := range []string{"../etc/shadow", ".ssh", "relative/dir", "/var/lib/lockai", "/etc/lockai", "/boot"} {
+		p := base.Clone()
+		p.Filesystem.ReadOnlyPaths = append(p.Filesystem.ReadOnlyPaths, badPath)
+		rep := ProveChange(base, p)
+		if !rep.HasCritical() {
+			t.Fatalf("expected critical finding for path %q, got %+v", badPath, rep.Findings)
+		}
+	}
+
+	// 4. Generalized two-label ccTLD wildcard detection.
+	for _, broad := range []string{"*.co.nz", "*.com.sg", "*.org.au", "*.gob.mx", "*.gouv.fr", "*.co.kr"} {
+		if !isBroadWildcardDomain(broad) {
+			t.Fatalf("expected %q flagged as broad two-label ccTLD wildcard", broad)
+		}
+	}
+	for _, safe := range []string{"*.docs.rs", "*.example.de", "*.api.github.com"} {
+		if isBroadWildcardDomain(safe) {
+			t.Fatalf("expected %q NOT flagged as broad wildcard", safe)
+		}
+	}
+}

@@ -37,6 +37,8 @@ CORES="${CORES:-4}"
 MEMORY="${MEMORY:-8192}"
 DISK_SIZE="${DISK_SIZE:-32G}"
 CLOUD_IMAGE_URL="${CLOUD_IMAGE_URL:-https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img}"
+CLOUD_IMAGE_SHA256="${CLOUD_IMAGE_SHA256:-}"
+CLOUD_IMAGE_SHA256_URL="${CLOUD_IMAGE_SHA256_URL:-}"
 CLOUD_INIT_FILE="${CLOUD_INIT_FILE:-${SCRIPT_DIR}/cloud-init.yaml}"
 SSH_PUBKEY_FILE="${SSH_PUBKEY_FILE:-}"
 CONVERT_TEMPLATE="${CONVERT_TEMPLATE:-1}"
@@ -60,6 +62,7 @@ Options:
   --memory MB             RAM in MiB (default: ${MEMORY})
   --disk SIZE             Root disk size, e.g. 32G (default: ${DISK_SIZE})
   --cloud-init PATH       Path to cloud-init.yaml (default: ${CLOUD_INIT_FILE})
+  --image-sha256 HASH     Expected SHA-256 checksum for cloud image (optional; otherwise verifies SHA256SUMS)
   --ssh-key PATH          SSH public key file to inject via cloud-init
   --ipconfig SPEC         Proxmox ipconfig0 value (default: ${IPCONFIG0})
   --no-template           Leave as runnable VM instead of converting to template
@@ -79,6 +82,7 @@ while [[ $# -gt 0 ]]; do
     --memory) MEMORY="$2"; shift 2 ;;
     --disk) DISK_SIZE="$2"; shift 2 ;;
     --cloud-init) CLOUD_INIT_FILE="$2"; shift 2 ;;
+    --image-sha256) CLOUD_IMAGE_SHA256="$2"; shift 2 ;;
     --ssh-key) SSH_PUBKEY_FILE="$2"; shift 2 ;;
     --ipconfig) IPCONFIG0="$2"; shift 2 ;;
     --no-template) CONVERT_TEMPLATE=0; shift ;;
@@ -99,6 +103,7 @@ die() {
 # 1. Verify Proxmox host prerequisites
 command -v qm >/dev/null 2>&1 || die "'qm' command not found. Run this script on a Proxmox VE node."
 command -v pvesm >/dev/null 2>&1 || die "'pvesm' command not found."
+command -v sha256sum >/dev/null 2>&1 || die "'sha256sum' command not found."
 [[ -f "${CLOUD_INIT_FILE}" ]] || die "cloud-init file not found: ${CLOUD_INIT_FILE}"
 
 if qm status "${VMID}" >/dev/null 2>&1; then
@@ -142,10 +147,11 @@ if ! pvesm status --storage "${SNIPPET_STORAGE}" >/dev/null 2>&1; then
   die "Snippet storage '${SNIPPET_STORAGE}' not found."
 fi
 
-# 4. Download cloud image into cache
+# 4. Download and verify cloud image SHA-256 into cache
 CACHE_DIR="/var/tmp/lockai-images"
 mkdir -p "${CACHE_DIR}"
-IMAGE_FILE="${CACHE_DIR}/$(basename "${CLOUD_IMAGE_URL}")"
+IMAGE_NAME="$(basename "${CLOUD_IMAGE_URL}")"
+IMAGE_FILE="${CACHE_DIR}/${IMAGE_NAME}"
 
 if [[ ! -f "${IMAGE_FILE}" ]]; then
   log "Downloading cloud image: ${CLOUD_IMAGE_URL}"
@@ -154,6 +160,19 @@ if [[ ! -f "${IMAGE_FILE}" ]]; then
 else
   log "Using cached cloud image: ${IMAGE_FILE}"
 fi
+
+EXPECTED_IMG_SHA256="${CLOUD_IMAGE_SHA256}"
+if [[ -z "${EXPECTED_IMG_SHA256}" ]]; then
+  SHA_URL="${CLOUD_IMAGE_SHA256_URL:-${CLOUD_IMAGE_URL%/*}/SHA256SUMS}"
+  log "Fetching cloud image checksums from ${SHA_URL}..."
+  SUMS_FILE="$(mktemp)"
+  curl -fL --retry 3 -o "${SUMS_FILE}" "${SHA_URL}" || { rm -f "${SUMS_FILE}"; die "Failed to fetch SHA256SUMS (pass --image-sha256 or CLOUD_IMAGE_SHA256 to pin explicitly)."; }
+  EXPECTED_IMG_SHA256="$(awk -v img="${IMAGE_NAME}" '$2 == img || $2 == "*"img {print $1; exit}' "${SUMS_FILE}")"
+  rm -f "${SUMS_FILE}"
+fi
+[[ "${EXPECTED_IMG_SHA256}" =~ ^[0-9a-fA-F]{64}$ ]] || die "Missing or invalid SHA-256 checksum for ${IMAGE_NAME} (set --image-sha256 or CLOUD_IMAGE_SHA256)."
+log "Verifying SHA-256 checksum for ${IMAGE_FILE}..."
+printf '%s  %s\n' "${EXPECTED_IMG_SHA256}" "${IMAGE_FILE}" | sha256sum -c - || die "SHA-256 verification failed for ${IMAGE_FILE}"
 
 # 5. Create KVM VM with --cpu host for nested virtualization + virtio devices
 NET_ARG="virtio,bridge=${BRIDGE},firewall=1"
