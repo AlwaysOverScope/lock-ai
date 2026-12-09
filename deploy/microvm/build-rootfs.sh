@@ -237,8 +237,8 @@ set -eu
 
 export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-# Mount kernel pseudo-filesystems with nosuid/nodev/noexec hardening
-mount -t proc -o nosuid,nodev,noexec proc /proc 2>/dev/null || true
+# Mount kernel pseudo-filesystems with nosuid/nodev/noexec/hidepid=2 hardening
+mount -t proc -o nosuid,nodev,noexec,hidepid=2 proc /proc 2>/dev/null || mount -t proc -o nosuid,nodev,noexec proc /proc 2>/dev/null || true
 mount -t sysfs -o nosuid,nodev,noexec sysfs /sys 2>/dev/null || true
 mount -t devtmpfs -o nosuid,noexec devtmpfs /dev 2>/dev/null || true
 mkdir -p /dev/pts /dev/shm /tmp /run /workspace

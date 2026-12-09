@@ -61,6 +61,7 @@ func TestWebFetchPolicyLiveGrantSecretInjectionAndRedaction(t *testing.T) {
 		t.Fatalf("NewAuditLog: %v", err)
 	}
 	pol := policy.DefaultPolicy()
+	pol.Network.AllowPrivateIPs = true
 	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "web.fetch")
 	pol.Secrets = []policy.SecretRule{
 		{
@@ -651,6 +652,7 @@ func TestEgressProxyPolicySecretInjectionAndRedaction(t *testing.T) {
 
 	audit, _ := policy.NewAuditLog("", 100)
 	pol := policy.DefaultPolicy()
+	pol.Network.AllowPrivateIPs = true
 	pol.Secrets = []policy.SecretRule{
 		{
 			Name:           "proxy_tok",

@@ -969,3 +969,48 @@ func TestSecurityRound3ApproveCheckedAndDynamicPluginLoopbackBlock(t *testing.T)
 		}
 	}
 }
+
+func TestSecurityRound4PluginReservedNamespacesRejected(t *testing.T) {
+	reg := NewPluginRegistry()
+
+	for _, badTool := range []string{
+		"bus.publish",
+		"plugin.bus.publish",
+		"session.info",
+		"plugin.session.spawn",
+		"request.submit",
+		"plugin.request.status",
+		"web.fetch",
+		"plugin.web.fetch",
+		"git.status",
+		"plugin.git.push",
+		"export.artifact",
+		"plugin.export.artifact",
+		"emit.response",
+		"plugin.emit.response",
+		"capability.call",
+		"plugin.capability.list",
+		"plugin.",
+	} {
+		if _, err := reg.Register(PluginManifest{
+			ID:       "reserved-test",
+			Kind:     PluginKindHTTP,
+			Endpoint: "http://127.0.0.1:18081",
+			Enabled:  true,
+			Tools:    []PluginToolDef{{Name: badTool}},
+		}); err == nil {
+			t.Fatalf("expected PluginRegistry.Register to reject reserved tool name %q", badTool)
+		}
+	}
+
+	// Non-reserved plugin tool names continue to register cleanly.
+	if _, err := reg.Register(PluginManifest{
+		ID:       "safe-ext",
+		Kind:     PluginKindHTTP,
+		Endpoint: "http://127.0.0.1:18082",
+		Enabled:  true,
+		Tools:    []PluginToolDef{{Name: "ext.echo_transform"}, {Name: "plugin.sql_query"}},
+	}); err != nil {
+		t.Fatalf("expected non-reserved plugin tool names accepted, got %v", err)
+	}
+}

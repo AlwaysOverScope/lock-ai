@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hmac
 import json
 import sys
 import threading
@@ -324,7 +325,8 @@ def make_handler(state: PluginState, manifest: dict[str, Any]) -> type[BaseHTTPR
             if not state.auth_token:
                 return True
             auth = self.headers.get("Authorization", "")
-            if auth == f"Bearer {state.auth_token}":
+            expected = f"Bearer {state.auth_token}"
+            if hmac.compare_digest(auth, expected):
                 return True
             self._send_json(401, {"ok": False, "error": "unauthorized"})
             return False
@@ -354,7 +356,8 @@ def make_handler(state: PluginState, manifest: dict[str, Any]) -> type[BaseHTTPR
                 self._send_json(200, {"ok": True, "plugin_id": state.plugin_id, "time": utc_now_iso()})
                 return
             if self.path == "/manifest":
-                self._send_json(200, manifest)
+                public_manifest = {k: v for k, v in manifest.items() if k != "auth_token"}
+                self._send_json(200, public_manifest)
                 return
             self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
 

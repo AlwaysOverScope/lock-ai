@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -604,5 +605,64 @@ func TestSecurityRound2GuestExecRequestReadOnlyAndEnvFiltering(t *testing.T) {
 	}
 	if reqLimits.Env["LOCKAI_BROKER"] != "vsock://2:7709" {
 		t.Fatalf("expected custom VsockPort 7709 in LOCKAI_BROKER, got %q", reqLimits.Env["LOCKAI_BROKER"])
+	}
+}
+
+func TestGuestPTYSessionReadBufBounded(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	// Blast > 5 MiB of stdout frames before any Read() call, then send exit=0.
+	const chunkBytes = 512 * 1024
+	const totalChunks = 11 // 5.5 MiB > maxGuestReadBufBytes (4 MiB)
+	errCh := make(chan error, 1)
+	go func() {
+		if _, err := readGuestFrame(c2); err != nil {
+			errCh <- err
+			return
+		}
+		for i := 0; i < totalChunks; i++ {
+			chunk := bytes.Repeat([]byte{byte('A' + i)}, chunkBytes)
+			frame, err := json.Marshal(map[string]string{
+				"type":     "stdout",
+				"data_b64": base64.StdEncoding.EncodeToString(chunk),
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if err := writeGuestFrame(c2, frame); err != nil {
+				errCh <- err
+				return
+			}
+		}
+		errCh <- writeGuestFrame(c2, []byte(`{"type":"exit","code":0}`))
+	}()
+
+	sess, err := StartGuestExec(c1, GuestExecRequest{Cmd: []string{"/bin/sh"}, UseShim: false})
+	if err != nil {
+		t.Fatalf("StartGuestExec: %v", err)
+	}
+	defer sess.Close()
+
+	if srvErr := <-errCh; srvErr != nil {
+		t.Fatalf("mock guestd write error: %v", srvErr)
+	}
+	code, err := sess.Wait()
+	if err != nil || code != 0 {
+		t.Fatalf("Wait() = (%d, %v), want (0, nil)", code, err)
+	}
+
+	got, err := io.ReadAll(sess)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if len(got) != maxGuestReadBufBytes {
+		t.Fatalf("expected bounded readBuf length %d, got %d", maxGuestReadBufBytes, len(got))
+	}
+	// Newest bytes ('K' = 'A'+10) must be preserved at the tail of the bounded buffer.
+	if got[len(got)-1] != byte('A'+totalChunks-1) {
+		t.Fatalf("expected tail byte %q, got %q", byte('A'+totalChunks-1), got[len(got)-1])
 	}
 }

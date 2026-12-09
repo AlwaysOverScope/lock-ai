@@ -64,6 +64,7 @@ type SandboxSpec struct {
 	RootfsPath     string            `json:"rootfs_path,omitempty"`
 	UseLandlock    bool              `json:"use_landlock,omitempty"`
 	UseSeccomp     bool              `json:"use_seccomp,omitempty"`
+	AllowNoShim    bool              `json:"allow_no_shim,omitempty"`
 	MaxProcesses   int               `json:"max_processes,omitempty"`
 	MaxFileSizeMB  int               `json:"max_file_size_mb,omitempty"`
 	MaxCPUSec      int               `json:"max_cpu_sec,omitempty"`

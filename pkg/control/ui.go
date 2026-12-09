@@ -1252,7 +1252,8 @@ const uiHTML = `<!DOCTYPE html>
       name: $('newSbName').value.trim(),
       driver: $('newSbDriver').value,
       seed_dir: $('newSbSeed').value.trim(),
-      use_landlock: $('newSbLandlock').checked
+      use_landlock: $('newSbLandlock').checked,
+      use_seccomp: true
     };
     var polRaw = $('newSbPolicy').value.trim();
     if (polRaw) req.policy_raw = polRaw;

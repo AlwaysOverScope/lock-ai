@@ -917,6 +917,16 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if expDir := strings.TrimSpace(proposed.Filesystem.ExportDir); expDir != "" {
+		mountDenyPaths := s.orch.hostMountDenyPaths(proposed.Filesystem.DenyPaths)
+		canonExp, expErr := validateHostMountSource("filesystem.export_dir", expDir, mountDenyPaths)
+		if expErr != nil {
+			writeError(w, http.StatusForbidden, expErr.Error())
+			return
+		}
+		proposed.Filesystem.ExportDir = canonExp
+	}
+
 	actor := strings.TrimSpace(wire.Actor)
 	if actor == "" {
 		actor = "operator"
@@ -1391,6 +1401,10 @@ func (s *Server) validateHTTPPolicyPath(rawPath string) (string, error) {
 		return "", fmt.Errorf("policy_path %q cannot be resolved: %w", rawPath, err)
 	}
 	resolvedPath = filepath.Clean(resolvedPath)
+	ext := strings.ToLower(filepath.Ext(resolvedPath))
+	if ext != ".yaml" && ext != ".yml" && ext != ".json" {
+		return "", fmt.Errorf("policy_path %q must have a .yaml, .yml, or .json extension", rawPath)
+	}
 
 	f, err := os.Open(resolvedPath)
 	if err != nil {

@@ -156,7 +156,19 @@ pub fn is_safe_confined_path(dir: &str) -> bool {
 pub fn build_exec_argv(
     req: &ExecRequest,
     shim_path: &Path,
+    effective_cwd: Option<&str>,
+) -> io::Result<Vec<String>> {
+    build_exec_argv_with_pty(req, shim_path, effective_cwd, None)
+}
+
+/// Like `build_exec_argv`, scoping Landlock `--rw` to the session's exact slave PTY
+/// device (`/dev/pts/<N>`) instead of the entire `/dev/pts` directory when `slave_pty_path`
+/// is provided.
+pub fn build_exec_argv_with_pty(
+    req: &ExecRequest,
+    shim_path: &Path,
     _effective_cwd: Option<&str>,
+    slave_pty_path: Option<&str>,
 ) -> io::Result<Vec<String>> {
     if req.use_shim {
         if !is_executable(shim_path) {
@@ -200,12 +212,18 @@ pub fn build_exec_argv(
                 "/dev/zero",
                 "/dev/urandom",
                 "/dev/tty",
-                "/dev/pts",
             ] {
                 if Path::new(dev_path).exists() {
                     argv.push("--rw".to_string());
                     argv.push(dev_path.to_string());
                 }
+            }
+            if let Some(pty_path) = slave_pty_path.filter(|p| !p.is_empty()) {
+                argv.push("--rw".to_string());
+                argv.push(pty_path.to_string());
+            } else if Path::new("/dev/pts").exists() {
+                argv.push("--rw".to_string());
+                argv.push("/dev/pts".to_string());
             }
             if Path::new("/workspace").exists() {
                 argv.push(if req.read_only_workspace {
@@ -320,7 +338,8 @@ impl PtyChild {
         if unsafe { ioctl(master.as_raw_fd(), TIOCGPTN, &mut pty_num as *mut c_uint) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let slave_path = CString::new(format!("/dev/pts/{}", pty_num)).map_err(|_| {
+        let slave_path_str = format!("/dev/pts/{}", pty_num);
+        let slave_path = CString::new(slave_path_str.as_str()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid slave pty path")
         })?;
 
@@ -343,7 +362,12 @@ impl PtyChild {
             None => None,
         };
 
-        let argv_strings = build_exec_argv(req, shim_path, effective_cwd.as_deref())?;
+        let argv_strings = build_exec_argv_with_pty(
+            req,
+            shim_path,
+            effective_cwd.as_deref(),
+            Some(slave_path_str.as_str()),
+        )?;
 
         let mut env_map: BTreeMap<String, String> = env::vars()
             .filter(|(k, v)| !is_dangerous_env_entry(k, v))
@@ -754,6 +778,33 @@ mod tests {
         assert!(
             !argv.windows(2).any(|w| w == ["--rw", "/workspace"]),
             "read_only_workspace must not grant --rw /workspace: {:?}",
+            argv
+        );
+    }
+
+    #[test]
+    fn test_build_exec_argv_scopes_landlock_to_exact_slave_pty() {
+        let req = ExecRequest {
+            cmd: vec!["/bin/sh".into()],
+            use_shim: true,
+            use_landlock: true,
+            ..Default::default()
+        };
+        let argv = build_exec_argv_with_pty(
+            &req,
+            Path::new("/bin/sh"),
+            Some("/workspace"),
+            Some("/dev/pts/7"),
+        )
+        .unwrap();
+        assert!(
+            argv.windows(2).any(|w| w == ["--rw", "/dev/pts/7"]),
+            "expected exact slave PTY --rw /dev/pts/7 in argv: {:?}",
+            argv
+        );
+        assert!(
+            !argv.windows(2).any(|w| w == ["--rw", "/dev/pts"]),
+            "blanket --rw /dev/pts must not be granted when slave PTY path is known: {:?}",
             argv
         );
     }
