@@ -708,7 +708,28 @@ func (b *Broker) handleCapabilityCall(ctx context.Context, env protocol.Envelope
 	}
 
 	// Enforce capability policy BEFORE invoking any built-in or external plugin.
-	capDec := b.engine.CheckCapability(env.SandboxID, env.SessionID, role, capName)
+	// If capName resolves to a registered plugin tool, evaluate BOTH the canonical
+	// "plugin.<name>" capability and the unprefixed alias so calling an unprefixed
+	// alias can NEVER bypass deny: ["plugin.*"] or require_approval: ["plugin.*"].
+	var capDec policy.Decision
+	if !isBuiltinCapability(capName) && b.plugins != nil {
+		if _, _, found := b.plugins.LookupTool(capName); found {
+			lower := strings.ToLower(capName)
+			unprefixed := strings.TrimPrefix(lower, "plugin.")
+			canonical := "plugin." + unprefixed
+			canonDec := b.engine.CheckCapability(env.SandboxID, env.SessionID, role, canonical)
+			if unprefixed != "" && unprefixed != canonical {
+				aliasDec := b.engine.CheckCapability(env.SandboxID, env.SessionID, role, unprefixed)
+				capDec = combinePluginCapabilityDecisions(canonDec, aliasDec)
+			} else {
+				capDec = canonDec
+			}
+		} else {
+			capDec = b.engine.CheckCapability(env.SandboxID, env.SessionID, role, capName)
+		}
+	} else {
+		capDec = b.engine.CheckCapability(env.SandboxID, env.SessionID, role, capName)
+	}
 	if !capDec.Allowed {
 		code := protocol.ErrCodePolicyDenied
 		if capDec.RequireApproval {
@@ -1192,6 +1213,50 @@ func (b *Broker) recordAudit(ev policy.AuditEvent) {
 	if b.audit != nil {
 		b.audit.Record(ev)
 	}
+}
+
+func isBuiltinCapability(capName string) bool {
+	switch strings.ToLower(strings.TrimSpace(capName)) {
+	case "web.fetch",
+		"git.status",
+		"git.diff",
+		"git.patch",
+		"git.fetch",
+		"git.push",
+		"export.artifact",
+		"emit.response":
+		return true
+	default:
+		return false
+	}
+}
+
+func isExplicitCapabilityDeny(dec policy.Decision) bool {
+	return !dec.Allowed && !dec.RequireApproval && dec.MatchedRule != "default_deny"
+}
+
+func combinePluginCapabilityDecisions(canonDec, aliasDec policy.Decision) policy.Decision {
+	// Any explicit deny on either canonical ("plugin.<name>") or unprefixed alias always wins.
+	if isExplicitCapabilityDeny(canonDec) {
+		return canonDec
+	}
+	if isExplicitCapabilityDeny(aliasDec) {
+		return aliasDec
+	}
+	// Any require_approval gate on either form cannot be bypassed via the other alias.
+	if !canonDec.Allowed && canonDec.RequireApproval {
+		return canonDec
+	}
+	if !aliasDec.Allowed && aliasDec.RequireApproval {
+		return aliasDec
+	}
+	if canonDec.Allowed {
+		return canonDec
+	}
+	if aliasDec.Allowed {
+		return aliasDec
+	}
+	return canonDec
 }
 
 func okResponse(id string, payload any, durationMs int64) protocol.Response {

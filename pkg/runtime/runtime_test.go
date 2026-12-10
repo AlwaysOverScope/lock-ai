@@ -1140,3 +1140,44 @@ func TestSecurityRound3StrictLandlockProxySkipVMMHardeningAndWorkspacePerms(t *t
 		}
 	}
 }
+
+func TestSecurityRound4ConfiguredMissingShimFailsClosed(t *testing.T) {
+	drv := NewBwrapDriver()
+	if drv.binaryPath() == "" {
+		drv.Binary = "/bin/true"
+	}
+
+	tmp := t.TempDir()
+	info := &SandboxInfo{ID: "sb-r4-shim", WorkspaceDir: filepath.Join(tmp, "ws")}
+	missingShim := filepath.Join(tmp, "missing-locksh-shim")
+
+	// Configured ShimBinary that does not exist MUST fail closed even when UseSeccomp=false & UseLandlock=false.
+	if _, err := drv.PrepareCommand(context.Background(), info, SandboxSpec{
+		ID:         "sb-r4-shim",
+		StateDir:   tmp,
+		ShimBinary: missingShim,
+	}, CommandSpec{Args: []string{"/bin/true"}}); err == nil {
+		t.Fatalf("expected fail-closed error when configured ShimBinary does not exist and AllowNoShim=false")
+	}
+
+	// Explicit AllowNoShim=true permits unshimmed execution when neither UseSeccomp nor UseLandlock is requested.
+	if _, err := drv.PrepareCommand(context.Background(), info, SandboxSpec{
+		ID:          "sb-r4-shim",
+		StateDir:    tmp,
+		ShimBinary:  missingShim,
+		AllowNoShim: true,
+	}, CommandSpec{Args: []string{"/bin/true"}}); err != nil {
+		t.Fatalf("expected AllowNoShim=true to permit unshimmed execution when UseSeccomp/UseLandlock are false, got %v", err)
+	}
+
+	// Even with AllowNoShim=true, requesting UseSeccomp=true or UseLandlock=true MUST still fail closed.
+	if _, err := drv.PrepareCommand(context.Background(), info, SandboxSpec{
+		ID:          "sb-r4-shim",
+		StateDir:    tmp,
+		ShimBinary:  missingShim,
+		UseSeccomp:  true,
+		AllowNoShim: true,
+	}, CommandSpec{Args: []string{"/bin/true"}}); err == nil {
+		t.Fatalf("expected fail-closed error when UseSeccomp=true even if AllowNoShim=true")
+	}
+}

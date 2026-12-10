@@ -720,3 +720,85 @@ func TestSecurityRound3HostMountsScopedPathsAndCheckedGrants(t *testing.T) {
 	delete(orch.sandboxes, sbID)
 	orch.mu.Unlock()
 }
+
+func TestSecurityRound4ExportDirAndPolicyPathExtensions(t *testing.T) {
+	orch, srv, ts := newTestControlServer(t, "")
+	ctx := context.Background()
+
+	// 1. CreateSandbox rejects sensitive ExportDir (direct, symlinked, or StateDir) even with ForceCritical=true.
+	tmp := t.TempDir()
+	etcLink := filepath.Join(tmp, "link-to-etc")
+	if err := os.Symlink("/etc", etcLink); err != nil {
+		t.Fatal(err)
+	}
+	for _, badExp := range []string{"/etc", etcLink, orch.Config().StateDir} {
+		pol := policy.DefaultPolicy()
+		pol.Filesystem.AllowHostExport = true
+		pol.Filesystem.ExportDir = badExp
+		if _, err := orch.CreateSandbox(ctx, CreateSandboxRequest{
+			Name:          "bad-export",
+			Driver:        runtime.DriverBwrap,
+			Policy:        &pol,
+			ForceCritical: true,
+		}); err == nil {
+			t.Fatalf("expected CreateSandbox to reject sensitive ExportDir %q", badExp)
+		}
+	}
+
+	// 2. PUT /api/sandboxes/{id}/policy rejects sensitive ExportDir with 403 Forbidden even with force_critical=true.
+	sbID := "sb-r4-export"
+	eng := policy.NewEngine(policy.DefaultPolicy(), orch.Audit())
+	orch.mu.Lock()
+	orch.sandboxes[sbID] = &ManagedSandbox{
+		Info:   &runtime.SandboxInfo{ID: sbID, Name: sbID},
+		Policy: eng,
+	}
+	orch.mu.Unlock()
+	defer func() {
+		orch.mu.Lock()
+		delete(orch.sandboxes, sbID)
+		orch.mu.Unlock()
+	}()
+
+	badPol := policy.DefaultPolicy()
+	badPol.Filesystem.AllowHostExport = true
+	badPol.Filesystem.ExportDir = etcLink
+	bodyBytes, _ := json.Marshal(UpdatePolicyRequest{
+		Policy:        &badPol,
+		ForceCritical: true,
+	})
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/sandboxes/"+sbID+"/policy", bytes.NewReader(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for PUT policy with sensitive ExportDir, got %d", resp.StatusCode)
+	}
+
+	// 3. validateHTTPPolicyPath restricts files to .yaml, .yml, or .json extensions.
+	policiesDir := filepath.Join(orch.Config().StateDir, "policies")
+	if err := os.MkdirAll(policiesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, badName := range []string{"secret.token", "notes.txt", "README", "key.pem"} {
+		p := filepath.Join(policiesDir, badName)
+		if err := os.WriteFile(p, []byte("name: test\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := srv.validateHTTPPolicyPath(p); err == nil {
+			t.Fatalf("expected validateHTTPPolicyPath to reject non-policy extension %q", badName)
+		}
+	}
+	for _, goodName := range []string{"ok.yaml", "ok.yml", "ok.json"} {
+		p := filepath.Join(policiesDir, goodName)
+		if err := os.WriteFile(p, []byte("name: test\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := srv.validateHTTPPolicyPath(p); err != nil {
+			t.Fatalf("expected validateHTTPPolicyPath to accept %q, got %v", goodName, err)
+		}
+	}
+}

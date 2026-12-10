@@ -246,6 +246,7 @@ func runSandbox(ctx context.Context, args []string) error {
 		seed := fs.String("seed", "", "optional host project directory to seed ephemeral workspace")
 		polPath := fs.String("policy", "", "optional YAML/JSON policy file")
 		landlock := fs.Bool("landlock", false, "enable Landlock LSM confinement inside locksh-shim")
+		seccomp := fs.Bool("seccomp", true, "require seccomp-bpf confinement inside locksh-shim (fail-closed if shim missing)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -272,6 +273,7 @@ func runSandbox(ctx context.Context, args []string) error {
 			SeedDir:     seedAbs,
 			PolicyPath:  polAbs,
 			UseLandlock: *landlock,
+			UseSeccomp:  *seccomp,
 		})
 		if err != nil {
 			return err
@@ -1608,6 +1610,7 @@ func runDemo(ctx context.Context) error {
 	// Configure a strict least-privilege policy with a host-held secret (NEVER exposed to sandbox!).
 	pol := policy.DefaultPolicy()
 	pol.Name = "demo-locked-policy"
+	pol.Network.AllowPrivateIPs = true
 	pol.Filesystem.AllowHostExport = true
 	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "export.artifact", "emit.response", "plugin.*", "ext.*")
 	pol.Secrets = []policy.SecretRule{
@@ -1667,9 +1670,10 @@ func runDemo(ctx context.Context) error {
 
 	// Provision fast locked sandbox seeded from host project.
 	sb, err := client.CreateSandbox(ctx, control.CreateSandboxRequest{
-		Name:    "demo-project",
-		Driver:  runtime.DriverBwrap,
-		SeedDir: seedDir,
+		Name:       "demo-project",
+		Driver:     runtime.DriverBwrap,
+		SeedDir:    seedDir,
+		UseSeccomp: h.Shim != "",
 	})
 	if err != nil {
 		return err

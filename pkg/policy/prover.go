@@ -240,6 +240,13 @@ func ProveChange(current, proposed Policy) ProofReport {
 				field,
 				fmt.Sprintf("broad subdomain wildcard %q matches an entire TLD", dr.Domain),
 			)
+		} else if ip, isIP := parseLiteralIP(dom); isIP && isPrivateOrLoopbackIPAddr(ip) {
+			addFinding(
+				RiskHigh,
+				"PRIVATE_IP_DOMAIN",
+				field,
+				fmt.Sprintf("domain rule %q permits outbound access to private/loopback/link-local IP %s", dr.Domain, ip),
+			)
 		}
 
 		// Cross-check DomainRule.InjectSecrets against wildcard domains and SecretRule.AllowedDomains.

@@ -147,32 +147,46 @@ if ! pvesm status --storage "${SNIPPET_STORAGE}" >/dev/null 2>&1; then
   die "Snippet storage '${SNIPPET_STORAGE}' not found."
 fi
 
-# 4. Download and verify cloud image SHA-256 into cache
-CACHE_DIR="/var/tmp/lockai-images"
-mkdir -p "${CACHE_DIR}"
+# 4. Download and verify cloud image SHA-256 using a private 0700 cache & staging dir
+CACHE_DIR="/var/cache/lockai-images"
+if [[ -L "${CACHE_DIR}" ]]; then
+  die "Refusing to use symlinked cache directory: ${CACHE_DIR}"
+fi
+install -d -m 0700 "${CACHE_DIR}"
+chmod 0700 "${CACHE_DIR}"
+STAGING_DIR="$(mktemp -d "${CACHE_DIR}/.staging.XXXXXX")"
+chmod 0700 "${STAGING_DIR}"
+cleanup_staging() {
+  rm -rf "${STAGING_DIR}"
+}
+trap cleanup_staging EXIT
+
 IMAGE_NAME="$(basename "${CLOUD_IMAGE_URL}")"
 IMAGE_FILE="${CACHE_DIR}/${IMAGE_NAME}"
-
-if [[ ! -f "${IMAGE_FILE}" ]]; then
-  log "Downloading cloud image: ${CLOUD_IMAGE_URL}"
-  curl -fL --retry 3 --progress-bar -o "${IMAGE_FILE}.tmp" "${CLOUD_IMAGE_URL}"
-  mv "${IMAGE_FILE}.tmp" "${IMAGE_FILE}"
-else
-  log "Using cached cloud image: ${IMAGE_FILE}"
-fi
 
 EXPECTED_IMG_SHA256="${CLOUD_IMAGE_SHA256}"
 if [[ -z "${EXPECTED_IMG_SHA256}" ]]; then
   SHA_URL="${CLOUD_IMAGE_SHA256_URL:-${CLOUD_IMAGE_URL%/*}/SHA256SUMS}"
   log "Fetching cloud image checksums from ${SHA_URL}..."
-  SUMS_FILE="$(mktemp)"
-  curl -fL --retry 3 -o "${SUMS_FILE}" "${SHA_URL}" || { rm -f "${SUMS_FILE}"; die "Failed to fetch SHA256SUMS (pass --image-sha256 or CLOUD_IMAGE_SHA256 to pin explicitly)."; }
+  SUMS_FILE="${STAGING_DIR}/SHA256SUMS"
+  curl -fL --retry 3 -o "${SUMS_FILE}" "${SHA_URL}" || die "Failed to fetch SHA256SUMS (pass --image-sha256 or CLOUD_IMAGE_SHA256 to pin explicitly)."
   EXPECTED_IMG_SHA256="$(awk -v img="${IMAGE_NAME}" '$2 == img || $2 == "*"img {print $1; exit}' "${SUMS_FILE}")"
-  rm -f "${SUMS_FILE}"
 fi
 [[ "${EXPECTED_IMG_SHA256}" =~ ^[0-9a-fA-F]{64}$ ]] || die "Missing or invalid SHA-256 checksum for ${IMAGE_NAME} (set --image-sha256 or CLOUD_IMAGE_SHA256)."
-log "Verifying SHA-256 checksum for ${IMAGE_FILE}..."
-printf '%s  %s\n' "${EXPECTED_IMG_SHA256}" "${IMAGE_FILE}" | sha256sum -c - || die "SHA-256 verification failed for ${IMAGE_FILE}"
+
+if [[ ! -f "${IMAGE_FILE}" ]]; then
+  log "Downloading cloud image: ${CLOUD_IMAGE_URL}"
+  STAGED_IMG="${STAGING_DIR}/${IMAGE_NAME}"
+  curl -fL --retry 3 --progress-bar -o "${STAGED_IMG}" "${CLOUD_IMAGE_URL}"
+  log "Verifying SHA-256 checksum for downloaded image..."
+  printf '%s  %s\n' "${EXPECTED_IMG_SHA256}" "${STAGED_IMG}" | sha256sum -c - || die "SHA-256 verification failed for ${STAGED_IMG}"
+  chmod 0600 "${STAGED_IMG}"
+  mv "${STAGED_IMG}" "${IMAGE_FILE}"
+else
+  log "Using cached cloud image: ${IMAGE_FILE}"
+  log "Verifying SHA-256 checksum for ${IMAGE_FILE}..."
+  printf '%s  %s\n' "${EXPECTED_IMG_SHA256}" "${IMAGE_FILE}" | sha256sum -c - || die "SHA-256 verification failed for ${IMAGE_FILE}"
+fi
 
 # 5. Create KVM VM with --cpu host for nested virtualization + virtio devices
 NET_ARG="virtio,bridge=${BRIDGE},firewall=1"

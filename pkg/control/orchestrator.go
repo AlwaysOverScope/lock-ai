@@ -573,10 +573,17 @@ func (o *Orchestrator) CreateSandbox(ctx context.Context, req CreateSandboxReque
 		return nil, fmt.Errorf("%w: %s", policy.ErrCriticalPolicyBlocked, proof.Summary)
 	}
 
-	// Validate & canonicalize SeedDir and all ReadOnlyMounts sources against
+	// Validate & canonicalize SeedDir, ExportDir, and all ReadOnlyMounts sources against
 	// policy deny_paths, daemon state/export/plugin dirs, and sensitive host paths
 	// before touching disk or launching runtime.
 	mountDenyPaths := o.hostMountDenyPaths(pol.Filesystem.DenyPaths)
+	if expDir := strings.TrimSpace(pol.Filesystem.ExportDir); expDir != "" {
+		canonExp, expErr := validateHostMountSource("filesystem.export_dir", expDir, mountDenyPaths)
+		if expErr != nil {
+			return nil, expErr
+		}
+		pol.Filesystem.ExportDir = canonExp
+	}
 	validatedSeedDir := strings.TrimSpace(req.SeedDir)
 	if validatedSeedDir != "" {
 		canonSeed, seedErr := validateHostMountSource("seed_dir", validatedSeedDir, mountDenyPaths)
@@ -765,6 +772,11 @@ func (o *Orchestrator) CreateSandbox(ctx context.Context, req CreateSandboxReque
 	maxProcesses := req.MaxProcesses
 	maxCPUSec := req.MaxCPUSec
 
+	useSeccomp := req.UseSeccomp
+	if !useSeccomp && strings.TrimSpace(o.cfg.ShimBinary) != "" {
+		useSeccomp = true
+	}
+
 	spec := runtime.SandboxSpec{
 		ID:             sbID,
 		Name:           sbName,
@@ -784,7 +796,7 @@ func (o *Orchestrator) CreateSandbox(ctx context.Context, req CreateSandboxReque
 		KernelPath:     strings.TrimSpace(os.Getenv("LOCKAI_KERNEL_PATH")),
 		RootfsPath:     strings.TrimSpace(os.Getenv("LOCKAI_ROOTFS_PATH")),
 		UseLandlock:    req.UseLandlock,
-		UseSeccomp:     req.UseSeccomp,
+		UseSeccomp:     useSeccomp,
 		MaxProcesses:   maxProcesses,
 		MaxFileSizeMB:  maxFileSizeMB,
 		MaxCPUSec:      maxCPUSec,
@@ -898,15 +910,20 @@ func (o *Orchestrator) CheckpointSandbox(ctx context.Context, id, name string) (
 	return resolved, nil
 }
 
-// RestoreSandbox restores a sandbox's workspace to a named checkpoint.
+// RestoreSandbox stops active sessions and restores a sandbox's workspace to a named checkpoint.
 func (o *Orchestrator) RestoreSandbox(ctx context.Context, id, name string) error {
 	sb, ok := o.GetSandbox(id)
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrSandboxNotFound, id)
 	}
+	sb.mu.RLock()
+	sbID := sb.Info.ID
+	sb.mu.RUnlock()
+
+	o.sessions.StopAllForSandbox(sbID)
+
 	sb.mu.Lock()
 	err := sb.Driver.Restore(ctx, sb.Info, name)
-	sbID := sb.Info.ID
 	sb.mu.Unlock()
 	if err != nil {
 		return err

@@ -459,9 +459,18 @@ func (w *WorkspaceManager) Restore(name string) error {
 			if perm == 0 {
 				perm = 0o644
 			}
-			out, err := wsRoot.OpenFile(cleanName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm|0o200)
+			out, err := wsRoot.OpenFile(cleanName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NONBLOCK, perm|0o200)
 			if err != nil {
 				return err
+			}
+			outInfo, statErr := out.Stat()
+			if statErr != nil {
+				_ = out.Close()
+				return statErr
+			}
+			if !outInfo.Mode().IsRegular() {
+				_ = out.Close()
+				return fmt.Errorf("refusing to restore onto non-regular file %q", cleanName)
 			}
 			remaining := MaxCheckpointBytes - totalBytes
 			n, copyErr := io.Copy(out, io.LimitReader(tr, remaining+1))
@@ -782,7 +791,7 @@ func copyFileBetweenRoots(srcRoot, dstRoot *os.Root, rel string, perm os.FileMod
 			return err
 		}
 	}
-	src, err := srcRoot.Open(rel)
+	src, err := srcRoot.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
@@ -798,9 +807,18 @@ func copyFileBetweenRoots(srcRoot, dstRoot *os.Root, rel string, perm os.FileMod
 	if perm == 0 {
 		perm = 0o644
 	}
-	dst, err := dstRoot.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm|0o200)
+	dst, err := dstRoot.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NONBLOCK, perm|0o200)
 	if err != nil {
 		return err
+	}
+	dstInfo, err := dst.Stat()
+	if err != nil {
+		_ = dst.Close()
+		return err
+	}
+	if !dstInfo.Mode().IsRegular() {
+		_ = dst.Close()
+		return fmt.Errorf("refusing to overwrite non-regular file %q", rel)
 	}
 
 	// Attempt instant Linux CoW reflink first; fall back seamlessly to io.Copy (copy_file_range).

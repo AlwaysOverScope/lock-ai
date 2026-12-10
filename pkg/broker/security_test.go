@@ -253,6 +253,7 @@ func TestSecurityEgressProxyHardening(t *testing.T) {
 	defer upstream.Close()
 
 	pol := policy.DefaultPolicy()
+	pol.Network.AllowPrivateIPs = true
 	pol.Network.RateLimitPerMin = 10
 	// Only privileged role "privileged-role" may access 127.0.0.1!
 	pol.SessionOverrides = map[string]*policy.SessionPolicyOverride{
@@ -1956,4 +1957,262 @@ func TestSecurityRound3VsockPeerCIDAndSSHPinning(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+func TestSecurityRound4NestedGitSubmoduleBlocked(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+
+	runGitCmd(ws, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(ws, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(ws, "add", "README.md")
+	runGitCmd(ws, "commit", "-m", "initial")
+
+	pwnMarker := filepath.Join(tmp, "SUBMODULE_PWNED")
+
+	// 1. Nested submodule directory with malicious sub/.git/config (core.fsmonitor / diff.external).
+	subDir := filepath.Join(ws, "sub")
+	if err := os.MkdirAll(filepath.Join(subDir, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	malSubCfg := "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = touch " + pwnMarker + "\n[diff]\n\texternal = touch " + pwnMarker + "\n"
+	if err := os.WriteFile(filepath.Join(subDir, ".git", "config"), []byte(malSubCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "file.txt"), []byte("subcontent\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Nested directory with a .git gitdir: pointer file and top-level .gitmodules.
+	subPtrDir := filepath.Join(ws, "nested", "subptr")
+	if err := os.MkdirAll(subPtrDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	extGitDir := filepath.Join(tmp, "external-gitdir")
+	if err := os.MkdirAll(extGitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extGitDir, "config"), []byte(malSubCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subPtrDir, ".git"), []byte("gitdir: "+extGitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".gitmodules"), []byte("[submodule \"sub\"]\n\tpath = sub\n\turl = file://"+extGitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify prepareSafeWorkTree excludes .git and .gitmodules at EVERY depth.
+	safeWT, wtCleanup, err := prepareSafeWorkTree(ws)
+	if err != nil {
+		t.Fatalf("prepareSafeWorkTree failed: %v", err)
+	}
+	defer wtCleanup()
+
+	for _, forbidden := range []string{
+		filepath.Join(safeWT, ".git"),
+		filepath.Join(safeWT, ".gitmodules"),
+		filepath.Join(safeWT, "sub", ".git"),
+		filepath.Join(safeWT, "sub", ".git", "config"),
+		filepath.Join(safeWT, "nested", "subptr", ".git"),
+	} {
+		if _, statErr := os.Lstat(forbidden); !os.IsNotExist(statErr) {
+			t.Fatalf("CRITICAL: prepareSafeWorkTree copied forbidden git metadata %q into safeWorkTree", forbidden)
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(safeWT, "sub", "file.txt")); statErr != nil {
+		t.Fatalf("expected normal nested file sub/file.txt copied into safeWorkTree, got %v", statErr)
+	}
+
+	// Modify tracked file and verify git.status, git.diff, and git.patch succeed without triggering RCE.
+	if err := os.WriteFile(filepath.Join(ws, "README.md"), []byte("modified\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pol := policy.DefaultPolicy()
+	pol.Capabilities.Allow = append(pol.Capabilities.Allow, "git.status", "git.diff", "git.patch")
+	brk := New(Config{
+		PinnedSandboxID:   "sb-submod",
+		Engine:            policy.NewEngine(pol, nil),
+		WorkspaceResolver: func(string) string { return ws },
+	})
+	for _, capName := range []string{"git.status", "git.diff", "git.patch"} {
+		resp := brk.HandleEnvelope(context.Background(), protocol.Envelope{
+			ID:        "r4-" + capName,
+			Type:      protocol.MsgCapabilityCall,
+			SandboxID: "sb-submod",
+			SessionID: "s1",
+			Payload:   mustMarshal(t, protocol.CapabilityCallPayload{Capability: capName}),
+		})
+		if !resp.OK {
+			t.Fatalf("expected %s to succeed cleanly with nested .git ignored, got %s: %s", capName, resp.ErrorCode, resp.Error)
+		}
+		if _, statErr := os.Stat(pwnMarker); statErr == nil {
+			t.Fatalf("CRITICAL RCE: nested submodule config executed host command during %s!", capName)
+		}
+	}
+}
+
+func TestSecurityRound4PluginAliasBypassBranchConfigAndCrossPortRedirect(t *testing.T) {
+	// 1. Plugin unprefixed alias CANNOT bypass deny: ["plugin.*"] or require_approval: ["plugin.*"].
+	pluginHits := 0
+	plugSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pluginHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"ran":true}}`))
+	}))
+	defer plugSrv.Close()
+
+	plugins := requests.NewPluginRegistry()
+	if _, err := plugins.Register(requests.PluginManifest{
+		ID:       "ext-demo",
+		Name:     "Ext Demo",
+		Kind:     requests.PluginKindHTTP,
+		Endpoint: plugSrv.URL,
+		Enabled:  true,
+		Tools:    []requests.PluginToolDef{{Name: "ext.echo_tool", Description: "Demo tool"}},
+	}); err != nil {
+		t.Fatalf("Register plugin: %v", err)
+	}
+
+	// (a) deny: ["plugin.*"] with allow: ["ext.*"] MUST deny calling unprefixed "ext.echo_tool"!
+	polDeny := policy.DefaultPolicy()
+	polDeny.Capabilities.Allow = append(polDeny.Capabilities.Allow, "ext.*")
+	polDeny.Capabilities.Deny = append(polDeny.Capabilities.Deny, "plugin.*")
+	brkDeny := New(Config{
+		PinnedSandboxID: "sb-plug-deny",
+		Engine:          policy.NewEngine(polDeny, nil),
+		Plugins:         plugins,
+	})
+	respDeny := brkDeny.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "plug-deny-1",
+		Type:      protocol.MsgCapabilityCall,
+		SandboxID: "sb-plug-deny",
+		SessionID: "s1",
+		Payload:   mustMarshal(t, protocol.CapabilityCallPayload{Capability: "ext.echo_tool"}),
+	})
+	if respDeny.OK || respDeny.ErrorCode != protocol.ErrCodePolicyDenied {
+		t.Fatalf("CRITICAL: unprefixed plugin alias bypassed deny:[\"plugin.*\"]! ok=%v code=%s err=%s", respDeny.OK, respDeny.ErrorCode, respDeny.Error)
+	}
+	if pluginHits != 0 {
+		t.Fatalf("plugin server should not have been called when denied, hits=%d", pluginHits)
+	}
+
+	// (b) require_approval: ["plugin.*"] with allow: ["ext.*"] MUST return APPROVAL_REQUIRED!
+	polAppr := policy.DefaultPolicy()
+	polAppr.Capabilities.Allow = append(polAppr.Capabilities.Allow, "ext.*")
+	polAppr.Capabilities.RequireApproval = append(polAppr.Capabilities.RequireApproval, "plugin.*")
+	brkAppr := New(Config{
+		PinnedSandboxID: "sb-plug-appr",
+		Engine:          policy.NewEngine(polAppr, nil),
+		Plugins:         plugins,
+	})
+	respAppr := brkAppr.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "plug-appr-1",
+		Type:      protocol.MsgCapabilityCall,
+		SandboxID: "sb-plug-appr",
+		SessionID: "s1",
+		Payload:   mustMarshal(t, protocol.CapabilityCallPayload{Capability: "ext.echo_tool"}),
+	})
+	if respAppr.OK || respAppr.ErrorCode != protocol.ErrCodeApprovalRequired {
+		t.Fatalf("CRITICAL: unprefixed plugin alias bypassed require_approval:[\"plugin.*\"]! ok=%v code=%s err=%s", respAppr.OK, respAppr.ErrorCode, respAppr.Error)
+	}
+
+	// (c) Without deny/require_approval on plugin.*, allow: ["ext.*"] still allows "ext.echo_tool".
+	polAllow := policy.DefaultPolicy()
+	polAllow.Capabilities.Allow = append(polAllow.Capabilities.Allow, "ext.*")
+	brkAllow := New(Config{
+		PinnedSandboxID: "sb-plug-allow",
+		Engine:          policy.NewEngine(polAllow, nil),
+		Plugins:         plugins,
+	})
+	respAllow := brkAllow.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "plug-allow-1",
+		Type:      protocol.MsgCapabilityCall,
+		SandboxID: "sb-plug-allow",
+		SessionID: "s1",
+		Payload:   mustMarshal(t, protocol.CapabilityCallPayload{Capability: "ext.echo_tool"}),
+	})
+	if !respAllow.OK {
+		t.Fatalf("expected unprefixed plugin call to succeed when allowed and not denied, got %s: %s", respAllow.ErrorCode, respAllow.Error)
+	}
+
+	// 2. inspectAndSanitizeGitConfig restricts [branch "<name>"] keys to remote/merge/pushremote/description.
+	goodCfg := "[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n\tpushremote = origin\n\tdescription = main branch\n"
+	if _, err := inspectAndSanitizeGitConfig(goodCfg, map[string]*gitRemoteConfig{}); err != nil {
+		t.Fatalf("expected allowed [branch] keys accepted, got %v", err)
+	}
+	badCfg := "[branch \"main\"]\n\tremote = origin\n\tautosetuprebase = always\n"
+	if _, err := inspectAndSanitizeGitConfig(badCfg, map[string]*gitRemoteConfig{}); err == nil {
+		t.Fatalf("expected disallowed [branch] key rejected by inspectAndSanitizeGitConfig")
+	}
+
+	// 3. web.fetch cross-port redirect on same host (127.0.0.1:portA -> 127.0.0.1:portB) strips Authorization & Cookie.
+	var targetSawAuth, targetSawCookie string
+	portBSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetSawAuth = r.Header.Get("Authorization")
+		targetSawCookie = r.Header.Get("Cookie")
+		_, _ = w.Write([]byte("portB-ok"))
+	}))
+	defer portBSrv.Close()
+
+	portASrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, portBSrv.URL+"/landing", http.StatusFound)
+	}))
+	defer portASrv.Close()
+
+	polWeb := policy.DefaultPolicy()
+	polWeb.Capabilities.Allow = append(polWeb.Capabilities.Allow, "web.fetch")
+	polWeb.Network.AllowDomains = []policy.DomainRule{{Domain: "127.0.0.1"}}
+	brkWeb := New(Config{
+		PinnedSandboxID: "sb-port-redir",
+		Engine:          policy.NewEngine(polWeb, nil),
+	})
+	respWeb := brkWeb.HandleEnvelope(context.Background(), protocol.Envelope{
+		ID:        "port-redir-1",
+		Type:      protocol.MsgCapabilityCall,
+		SandboxID: "sb-port-redir",
+		SessionID: "s1",
+		Payload: mustMarshal(t, protocol.CapabilityCallPayload{
+			Capability: "web.fetch",
+			Args: mustMarshal(t, WebFetchArgs{
+				URL: portASrv.URL + "/start",
+				Headers: map[string]string{
+					"Authorization": "Bearer portA-only-token",
+					"Cookie":        "session=portA-secret",
+				},
+			}),
+		}),
+	})
+	if !respWeb.OK {
+		t.Fatalf("expected cross-port redirect to allowed host to succeed with stripped auth, got %s: %s", respWeb.ErrorCode, respWeb.Error)
+	}
+	if targetSawAuth != "" || targetSawCookie != "" {
+		t.Fatalf("CRITICAL: cross-port redirect leaked auth headers! Authorization=%q Cookie=%q", targetSawAuth, targetSawCookie)
+	}
 }

@@ -33,6 +33,20 @@ var (
 	ErrPluginNotFound = errors.New("plugin or tool not found")
 	// ErrPluginDisabled indicates the matched plugin is currently disabled.
 	ErrPluginDisabled = errors.New("plugin is disabled")
+
+	// reservedPluginToolNamespaces are built-in capability prefixes that external
+	// plugins may never register tools under (prevents shadowing built-ins or
+	// inheriting built-in allowlist patterns such as bus.*, session.*, request.*).
+	reservedPluginToolNamespaces = []string{
+		"bus.",
+		"session.",
+		"request.",
+		"web.",
+		"git.",
+		"export.",
+		"emit.",
+		"capability.",
+	}
 )
 
 // PluginRegistry manages dynamically registered external-repo plugins and
@@ -393,12 +407,18 @@ func (r *PluginRegistry) registerLocked(cp *PluginManifest, allowOverwrite bool)
 		if name == "" {
 			continue
 		}
+		unprefixed := strings.TrimPrefix(name, "plugin.")
+		if unprefixed == "" {
+			return nil, fmt.Errorf("plugin tool name %q must not be empty after plugin. prefix", td.Name)
+		}
+		for _, ns := range reservedPluginToolNamespaces {
+			if strings.HasPrefix(unprefixed, ns) {
+				return nil, fmt.Errorf("plugin tool %q uses reserved built-in namespace %q", td.Name, ns)
+			}
+		}
 		keys := []string{name}
 		if strings.HasPrefix(name, "plugin.") {
-			alt := strings.TrimPrefix(name, "plugin.")
-			if alt != "" {
-				keys = append(keys, alt)
-			}
+			keys = append(keys, unprefixed)
 		} else {
 			keys = append(keys, "plugin."+name)
 		}

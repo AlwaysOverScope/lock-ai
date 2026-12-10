@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lock-ai/lock-ai/pkg/policy"
@@ -383,9 +384,9 @@ func (b *Broker) handleWebFetch(ctx context.Context, env protocol.Envelope, role
 	}
 
 	// Track which secret headers were injected/substituted on the previous hop so
-	// we NEVER leak them across a redirect to another host.
+	// we NEVER leak them across a redirect to another host or port.
 	prevSecretRules := secretRules
-	lastHost := parsed.Host
+	lastOriginHostPort := canonicalHostPort(parsed)
 
 	transport := b.baseHTTPTransport()
 	client := &http.Client{
@@ -419,17 +420,18 @@ func (b *Broker) handleWebFetch(ctx context.Context, env protocol.Envelope, role
 				return &policyRedirectError{reason: fmt.Sprintf("redirect to %q blocked: %s", nextReq.URL.Host, hopDec.Reason)}
 			}
 			nextReq.Header.Set("Accept-Encoding", "identity")
-			if !strings.EqualFold(nextReq.URL.Hostname(), stripHostPort(lastHost)) {
-				// Block cross-host redirects when the originating URL carried a substituted secret.
+			nextOriginHostPort := canonicalHostPort(nextReq.URL)
+			if nextOriginHostPort != lastOriginHostPort {
+				// Block cross-origin (host or port) redirects when the originating URL carried a substituted secret.
 				if urlHadSecret {
 					return &policyRedirectError{reason: "cross-host redirect from secret-bearing URL blocked"}
 				}
-				// Block cross-host 307/308 redirects that would replay a secret-bearing request body.
+				// Block cross-origin 307/308 redirects that would replay a secret-bearing request body.
 				if bodyHadSecret && (nextReq.Body != nil || nextReq.GetBody != nil) {
 					return &policyRedirectError{reason: "cross-host redirect with secret-bearing request body blocked"}
 				}
 				// Strip all auth/cookie headers, all placeholder-substituted headers,
-				// and all previously injected secret headers before crossing hosts.
+				// and all previously injected secret headers before crossing origins.
 				nextReq.Header.Del("Authorization")
 				nextReq.Header.Del("Cookie")
 				nextReq.Header.Del("Proxy-Authorization")
@@ -448,7 +450,7 @@ func (b *Broker) handleWebFetch(ctx context.Context, env protocol.Envelope, role
 					b.secrets.InjectHeaders(nextRules, nextReq.Header)
 				}
 				prevSecretRules = nextRules
-				lastHost = nextReq.URL.Host
+				lastOriginHostPort = nextOriginHostPort
 			}
 			return nil
 		},
@@ -572,6 +574,9 @@ var gitHardenedPrefixArgs = []string{
 	"-c", "protocol.file.allow=never",
 	"-c", "protocol.ext.allow=never",
 	"-c", "core.symlinks=false",
+	"-c", "diff.ignoreSubmodules=all",
+	"-c", "status.submoduleSummary=false",
+	"-c", "submodule.recurse=false",
 }
 
 // gitRemoteConfig holds parsed remote URLs from .git/config.
@@ -611,7 +616,7 @@ func copyRegularFileFromRoot(root *os.Root, relSrc, dstPath string, totalFiles *
 		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf(".git exceeds maximum file count (%d)", maxSafeGitFiles)}
 	}
 
-	in, err := root.Open(relSrc)
+	in, err := root.OpenFile(relSrc, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open %q blocked: %v", relSlash, err)}
 	}
@@ -662,7 +667,7 @@ func copyGitTreeFromRoot(root *os.Root, relSrc, dstDir string, depth int, totalF
 	if err := os.MkdirAll(dstDir, 0o700); err != nil {
 		return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("mkdir synthetic git dir: %v", err)}
 	}
-	dir, err := root.Open(relSrc)
+	dir, err := root.OpenFile(relSrc, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open %q blocked: %v", filepath.ToSlash(relSrc), err)}
 	}
@@ -819,7 +824,7 @@ func syncSafeGitFetchBack(safeGitDir, workspace string) error {
 			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("stat destination %q blocked: %v", dstRel, lstatErr)}
 		}
 
-		in, err := safeRoot.Open(srcRel)
+		in, err := safeRoot.OpenFile(srcRel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 		if err != nil {
 			return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("open synthetic git file %q: %v", srcSlash, err)}
 		}
@@ -829,7 +834,7 @@ func syncSafeGitFetchBack(safeGitDir, workspace string) error {
 			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("non-regular synthetic git file %q is blocked", srcSlash)}
 		}
 
-		out, err := wsRoot.OpenFile(dstRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		out, err := wsRoot.OpenFile(dstRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NONBLOCK, 0o600)
 		if errors.Is(err, os.ErrPermission) {
 			// Overwrite read-only (0444) existing regular git files cleanly after re-verifying non-symlink.
 			reInfo, reErr := wsRoot.Lstat(dstRel)
@@ -839,12 +844,16 @@ func syncSafeGitFetchBack(safeGitDir, workspace string) error {
 			if rmErr := wsRoot.Remove(dstRel); rmErr != nil {
 				return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("remove read-only git file %q: %v", dstRel, rmErr)}
 			}
-			out, err = wsRoot.OpenFile(dstRel, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+			out, err = wsRoot.OpenFile(dstRel, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NONBLOCK, 0o600)
 		}
 		if err != nil {
 			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open destination %q blocked: %v", dstRel, err)}
 		}
 		defer out.Close()
+		outStat, statErr := out.Stat()
+		if statErr != nil || !outStat.Mode().IsRegular() {
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("destination %q in .git is not a regular file", dstRel)}
+		}
 
 		remaining := maxSafeGitBytes - totalBytes
 		if remaining < 0 {
@@ -983,9 +992,14 @@ func prepareSafeGitDir(workspace string) (string, map[string]*gitRemoteConfig, f
 		if cfgStat.Mode()&os.ModeSymlink != 0 || !cfgStat.Mode().IsRegular() {
 			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: ".git/config must be a regular file (symlinks blocked)"}
 		}
-		cfgFile, err := root.Open(filepath.Join(".git", "config"))
+		cfgFile, err := root.OpenFile(filepath.Join(".git", "config"), os.O_RDONLY|syscall.O_NONBLOCK, 0)
 		if err != nil {
 			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open .git/config: %v", err)}
+		}
+		cfgFi, fstatErr := cfgFile.Stat()
+		if fstatErr != nil || !cfgFi.Mode().IsRegular() {
+			_ = cfgFile.Close()
+			return "", nil, nil, &capError{code: protocol.ErrCodePolicyDenied, msg: ".git/config must be a regular file (symlinks/FIFOs blocked)"}
 		}
 		cfgBytes, readErr := io.ReadAll(io.LimitReader(cfgFile, maxGitConfigBytes+1))
 		_ = cfgFile.Close()
@@ -1080,7 +1094,8 @@ func prepareSafeGitDir(workspace string) (string, map[string]*gitRemoteConfig, f
 // prepareSafeWorkTree materializes a bounded, host-owned snapshot of workspace's
 // working tree via os.OpenRoot (copying regular files only, rejecting symlinks,
 // FIFOs, sockets, and device nodes, enforcing file-count and total-byte caps,
-// and excluding .git) so host git never dereferences a sandbox-writable work-tree.
+// and excluding .git and .gitmodules at every directory depth) so host git never
+// dereferences a sandbox-writable work-tree or nested submodule git metadata.
 func prepareSafeWorkTree(workspace string) (string, func(), error) {
 	absWS, err := filepath.EvalSymlinks(workspace)
 	if err != nil {
@@ -1119,7 +1134,7 @@ func prepareSafeWorkTree(workspace string) (string, func(), error) {
 				return &capError{code: protocol.ErrCodeInternal, msg: fmt.Sprintf("mkdir synthetic worktree dir: %v", err)}
 			}
 		}
-		dir, err := root.Open(relDir)
+		dir, err := root.OpenFile(relDir, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 		if err != nil {
 			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open workspace dir %q blocked: %v", filepath.ToSlash(relDir), err)}
 		}
@@ -1136,7 +1151,7 @@ func prepareSafeWorkTree(workspace string) (string, func(), error) {
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 		for _, entry := range entries {
 			name := entry.Name()
-			if relDir == "." && name == ".git" {
+			if name == ".git" || name == ".gitmodules" {
 				continue
 			}
 			childRel := name
@@ -1168,7 +1183,7 @@ func prepareSafeWorkTree(workspace string) (string, func(), error) {
 				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("workspace exceeds maximum file count (%d)", maxSafeWorkTreeFiles)}
 			}
 
-			in, err := root.Open(childRel)
+			in, err := root.OpenFile(childRel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					continue
@@ -1246,6 +1261,15 @@ func isAllowedCoreGitKey(keyLower string) bool {
 func isAllowedRemoteGitKey(keyLower string) bool {
 	switch keyLower {
 	case "url", "pushurl", "fetch":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedBranchGitKey(keyLower string) bool {
+	switch keyLower {
+	case "remote", "merge", "pushremote", "description":
 		return true
 	default:
 		return false
@@ -1379,6 +1403,9 @@ func inspectAndSanitizeGitConfig(content string, remotes map[string]*gitRemoteCo
 		case "branch":
 			if curSubsection == "" {
 				return &capError{code: protocol.ErrCodePolicyDenied, msg: "forbidden bare [branch] section in .git/config"}
+			}
+			if !isAllowedBranchGitKey(keyLower) {
+				return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden .git/config directive branch.%s", keyLower)}
 			}
 		default:
 			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("forbidden .git/config section [%s]", curSection)}
@@ -1626,11 +1653,16 @@ func readCurrentGitBranchSafely(workspace string) (string, error) {
 		return "", &capError{code: protocol.ErrCodePolicyDenied, msg: ".git/HEAD must be a regular file"}
 	}
 
-	f, err := root.Open(headPath)
+	f, err := root.OpenFile(headPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", &capError{code: protocol.ErrCodeInvalidArgs, msg: "git.push could not open .git/HEAD; specify branch explicitly"}
 	}
 	defer f.Close()
+
+	fi, fstatErr := f.Stat()
+	if fstatErr != nil || !fi.Mode().IsRegular() {
+		return "", &capError{code: protocol.ErrCodePolicyDenied, msg: ".git/HEAD must be a regular file"}
+	}
 
 	data, err := io.ReadAll(io.LimitReader(f, 4096))
 	if err != nil {
@@ -1769,6 +1801,17 @@ func (b *Broker) runGitWithDir(ctx context.Context, workTree, safeGitDir string,
 				envList = append(envList, k+"="+v)
 			}
 		}
+		if proxyURL != "" {
+			// Pass the authenticated loopback egress proxy via environment variables
+			// rather than `-c http.proxy=...` in argv so the 256-bit proxy token is
+			// never exposed in /proc/<pid>/cmdline.
+			envList = append(envList,
+				"HTTPS_PROXY="+proxyURL,
+				"https_proxy="+proxyURL,
+				"HTTP_PROXY="+proxyURL,
+				"http_proxy="+proxyURL,
+			)
+		}
 		cmd.Env = envList
 	}
 
@@ -1819,7 +1862,7 @@ func (b *Broker) handleGitStatus(ctx context.Context, env protocol.Envelope, rol
 	if err != nil {
 		return nil, err
 	}
-	gitArgs := []string{"status"}
+	gitArgs := []string{"status", "--ignore-submodules=all"}
 	if args.Porcelain {
 		gitArgs = append(gitArgs, "--porcelain=v1")
 	} else if args.Short {
@@ -1855,7 +1898,7 @@ func (b *Broker) handleGitDiff(ctx context.Context, env protocol.Envelope, role 
 	if err != nil {
 		return nil, err
 	}
-	gitArgs := []string{"diff", "--no-ext-diff", "--no-textconv"}
+	gitArgs := []string{"diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"}
 	if args.Staged {
 		gitArgs = append(gitArgs, "--cached")
 	}
@@ -1968,7 +2011,7 @@ func (b *Broker) handleGitPatch(ctx context.Context, env protocol.Envelope, role
 		return nil, err
 	}
 
-	gitArgs := []string{"diff", "--no-ext-diff", "--no-textconv"}
+	gitArgs := []string{"diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"}
 	if args.Staged {
 		gitArgs = append(gitArgs, "--cached")
 	}
@@ -2120,7 +2163,7 @@ func (b *Broker) handleGitFetch(ctx context.Context, env protocol.Envelope, role
 		return nil, err
 	}
 
-	gitArgs := []string{"fetch"}
+	gitArgs := []string{"fetch", "--recurse-submodules=no"}
 	if args.Prune {
 		gitArgs = append(gitArgs, "--prune")
 	}
@@ -2154,7 +2197,6 @@ func (b *Broker) handleGitFetch(ctx context.Context, env protocol.Envelope, role
 			defer ep.Close()
 			proxyURL = ep.TCPProxyURL()
 		}
-		extraCfg = append(extraCfg, "-c", "http.proxy="+proxyURL)
 	}
 
 	emptyWorkTree, wtErr := os.MkdirTemp("", "lockai-gitwt-*")
@@ -2241,7 +2283,7 @@ func (b *Broker) handleGitPush(ctx context.Context, env protocol.Envelope, role 
 		return nil, &capError{code: protocol.ErrCodeRateLimited, msg: "network rate limit exceeded"}
 	}
 
-	gitArgs := []string{"push"}
+	gitArgs := []string{"push", "--recurse-submodules=no"}
 	if args.SetUpstream {
 		gitArgs = append(gitArgs, "-u")
 	}
@@ -2267,7 +2309,6 @@ func (b *Broker) handleGitPush(ctx context.Context, env protocol.Envelope, role 
 			defer ep.Close()
 			proxyURL = ep.TCPProxyURL()
 		}
-		extraCfg = append(extraCfg, "-c", "http.proxy="+proxyURL)
 	}
 
 	emptyWorkTree, wtErr := os.MkdirTemp("", "lockai-gitwt-*")
@@ -2581,11 +2622,20 @@ func maxBodyBytesForDomain(pol policy.Policy, sessionID, role, host, method stri
 	return defaultMaxBodyBytes
 }
 
-func stripHostPort(host string) string {
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		return h
+func canonicalHostPort(u *url.URL) string {
+	if u == nil {
+		return ""
 	}
-	return strings.Trim(host, "[]")
+	host := strings.ToLower(strings.Trim(strings.TrimSpace(u.Hostname()), "[]"))
+	port := strings.TrimSpace(u.Port())
+	if port == "" {
+		if strings.EqualFold(u.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func isWithinDir(baseDir, targetPath string) bool {
@@ -2634,7 +2684,7 @@ func copyFileWithHash(root *os.Root, relSrc, dst string, h io.Writer, maxBytes i
 		return 0, &capError{code: protocol.ErrCodeInvalidArgs, msg: fmt.Sprintf("artifact %q is not a regular file", relSrc)}
 	}
 
-	in, err := root.Open(relSrc)
+	in, err := root.OpenFile(relSrc, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return 0, &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open artifact %q blocked: %v", relSrc, err)}
 	}
@@ -2679,9 +2729,14 @@ func copyDirSafely(root *os.Root, rootRelDir, dstDir string) (int64, int, string
 		if depth > maxExportDirDepth {
 			return &capError{code: protocol.ErrCodePolicyDenied, msg: "artifact directory nesting depth exceeded"}
 		}
-		dir, err := root.Open(curRel)
+		dir, err := root.OpenFile(curRel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 		if err != nil {
 			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("open directory %q blocked: %v", curRel, err)}
+		}
+		dirInfo, statErr := dir.Stat()
+		if statErr != nil || !dirInfo.IsDir() {
+			_ = dir.Close()
+			return &capError{code: protocol.ErrCodePolicyDenied, msg: fmt.Sprintf("artifact path %q must be a real directory", curRel)}
 		}
 		entries, readErr := dir.ReadDir(-1)
 		_ = dir.Close()

@@ -986,3 +986,48 @@ func TestSecurityRound3GitPushSlashValidationAndProverHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestSecurityRound4PrivateIPProverAndGrantValidation(t *testing.T) {
+	base := DefaultPolicy()
+
+	// 1. ProveChange classifies literal private/loopback/link-local IPs in allow_domains as RiskHigh.
+	for _, privIP := range []string{"127.0.0.1", "10.0.0.1", "192.168.1.10", "169.254.169.254", "::1"} {
+		prop := base.Clone()
+		prop.Network.AllowDomains = append(prop.Network.AllowDomains, DomainRule{Domain: privIP})
+		rep := ProveChange(base, prop)
+		if rep.MaxRisk != RiskHigh || rep.Safe {
+			t.Fatalf("expected RiskHigh/Safe=false for private IP %q in allow_domains, got MaxRisk=%s Safe=%v findings=%+v",
+				privIP, rep.MaxRisk, rep.Safe, rep.Findings)
+		}
+		foundCode := false
+		for _, f := range rep.Findings {
+			if f.Code == "PRIVATE_IP_DOMAIN" && f.Severity == RiskHigh {
+				foundCode = true
+				break
+			}
+		}
+		if !foundCode {
+			t.Fatalf("expected PRIVATE_IP_DOMAIN RiskHigh finding for %q, got %+v", privIP, rep.Findings)
+		}
+	}
+
+	// 2. ValidateGrant & AddGrantChecked reject private/loopback/link-local IPs when AllowPrivateIPs=false.
+	eng := NewEngine(DefaultPolicy(), nil)
+	for _, privIP := range []string{"127.0.0.1", "10.0.0.5", "169.254.169.254", "::1"} {
+		g := TempGrant{Kind: GrantKindDomain, Target: privIP}
+		if err := ValidateGrant(g); err == nil {
+			t.Fatalf("expected ValidateGrant to reject private IP %q", privIP)
+		}
+		if _, err := eng.AddGrantChecked(g); err == nil {
+			t.Fatalf("expected AddGrantChecked to reject private IP %q when AllowPrivateIPs=false", privIP)
+		}
+	}
+
+	// 3. When AllowPrivateIPs=true, explicit private IP grants are permitted.
+	polPriv := DefaultPolicy()
+	polPriv.Network.AllowPrivateIPs = true
+	engPriv := NewEngine(polPriv, nil)
+	if _, err := engPriv.AddGrantChecked(TempGrant{Kind: GrantKindDomain, Target: "127.0.0.1"}); err != nil {
+		t.Fatalf("expected AddGrantChecked to accept 127.0.0.1 when AllowPrivateIPs=true, got %v", err)
+	}
+}

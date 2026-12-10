@@ -26,6 +26,10 @@ const (
 
 	// readBufShrinkThreshold drops oversized internal read buffers once fully drained.
 	readBufShrinkThreshold = 256 * 1024
+
+	// maxGuestReadBufBytes caps unread guest PTY stdout buffered in memory (4 MiB)
+	// so a noisy guest cannot OOM the host daemon if a reader lags behind.
+	maxGuestReadBufBytes = 4 * 1024 * 1024
 )
 
 // GuestExecRequest matches locksh-guestd's ExecRequest wire JSON schema byte-for-byte.
@@ -292,7 +296,19 @@ func (s *GuestPTYSession) readLoop() {
 			}
 			if len(data) > 0 {
 				s.readMu.Lock()
-				_, _ = s.readBuf.Write(data)
+				if len(data) >= maxGuestReadBufBytes {
+					s.readBuf.Reset()
+					_, _ = s.readBuf.Write(data[len(data)-maxGuestReadBufBytes:])
+				} else {
+					if overflow := s.readBuf.Len() + len(data) - maxGuestReadBufBytes; overflow > 0 {
+						s.readBuf.Next(overflow)
+					}
+					_, _ = s.readBuf.Write(data)
+				}
+				if s.readBuf.Cap() > maxGuestReadBufBytes*2 {
+					kept := append([]byte(nil), s.readBuf.Bytes()...)
+					s.readBuf = *bytes.NewBuffer(kept)
+				}
 				s.readCond.Broadcast()
 				s.readMu.Unlock()
 			}

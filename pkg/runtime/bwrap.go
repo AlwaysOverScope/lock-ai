@@ -198,10 +198,15 @@ func validateSandboxPath(label, p string) error {
 
 func validateSpecAndCommand(spec SandboxSpec, cmd CommandSpec) error {
 	// Fail-closed: if kernel security enforcement (seccomp or Landlock) is requested,
+	// or if a shim binary path is configured without explicit AllowNoShim opt-out,
 	// locksh-shim MUST be present rather than silently skipped.
 	if (spec.UseSeccomp || spec.UseLandlock) && !fileExists(spec.ShimBinary) {
 		return fmt.Errorf("security enforcement requested (use_seccomp=%v, use_landlock=%v) but locksh-shim binary %q does not exist",
 			spec.UseSeccomp, spec.UseLandlock, spec.ShimBinary)
+	}
+	if spec.ShimBinary != "" && !spec.AllowNoShim && !fileExists(spec.ShimBinary) {
+		return fmt.Errorf("configured locksh-shim binary %q does not exist (set allow_no_shim=true to explicitly permit unshimmed execution)",
+			spec.ShimBinary)
 	}
 
 	if cmd.WorkDir != "" {

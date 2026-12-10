@@ -143,9 +143,16 @@ func (e *Engine) UpdatePolicy(proposed Policy, actor string, forceCritical bool)
 var ErrInvalidGrant = errors.New("invalid temporary grant")
 
 // ValidateGrant checks that a TempGrant has a supported kind and a non-empty,
-// non-universal target (rejecting bare "*" / "*.*" and broad TLD wildcards while
-// allowing scoped patterns such as "plugin.*" or "*.docs.rs").
+// non-universal target (rejecting bare "*" / "*.*" and broad TLD wildcards, as
+// well as literal private/loopback/link-local IPs by default, while allowing
+// scoped patterns such as "plugin.*" or "*.docs.rs").
 func ValidateGrant(grant TempGrant) error {
+	return ValidateGrantForPolicy(grant, false)
+}
+
+// ValidateGrantForPolicy validates grant with awareness of whether the active
+// policy explicitly enables network.allow_private_ips.
+func ValidateGrantForPolicy(grant TempGrant, allowPrivateIPs bool) error {
 	switch grant.Kind {
 	case GrantKindDomain:
 		target := normalizeDomainPattern(grant.Target)
@@ -154,6 +161,11 @@ func ValidateGrant(grant TempGrant) error {
 		}
 		if target == "*" || target == "*.*" || isBroadWildcardDomain(target) {
 			return fmt.Errorf("%w: wildcard domain target %q is not allowed", ErrInvalidGrant, grant.Target)
+		}
+		if !allowPrivateIPs {
+			if ip, isIP := parseLiteralIP(target); isIP && isPrivateOrLoopbackIPAddr(ip) {
+				return fmt.Errorf("%w: private/loopback/link-local IP target %q is not allowed when network.allow_private_ips=false", ErrInvalidGrant, grant.Target)
+			}
 		}
 		return nil
 	case GrantKindCapability:
@@ -211,7 +223,10 @@ func (e *Engine) AddGrant(grant TempGrant) TempGrant {
 // AddGrantChecked validates and inserts a live TempGrant, purging any expired
 // grants first, and returns an error if the grant is invalid.
 func (e *Engine) AddGrantChecked(grant TempGrant) (TempGrant, error) {
-	if err := ValidateGrant(grant); err != nil {
+	e.mu.RLock()
+	allowPrivateIPs := e.policy.Network.AllowPrivateIPs
+	e.mu.RUnlock()
+	if err := ValidateGrantForPolicy(grant, allowPrivateIPs); err != nil {
 		e.recordAudit(AuditEvent{
 			SessionID: grant.SessionID,
 			Actor:     grant.GrantedBy,
@@ -513,7 +528,7 @@ func (e *Engine) evalDomainLocked(pol Policy, grants []TempGrant, now time.Time,
 
 	// 3. Active non-expired TempGrants.
 	for _, g := range grants {
-		if g.Kind != GrantKindDomain || g.IsExpired(now) || ValidateGrant(g) != nil {
+		if g.Kind != GrantKindDomain || g.IsExpired(now) || ValidateGrantForPolicy(g, pol.Network.AllowPrivateIPs) != nil {
 			continue
 		}
 		if !grantAppliesToSession(g, sessionID) {
