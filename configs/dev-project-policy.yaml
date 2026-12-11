@@ -31,7 +31,8 @@ filesystem:
     - /root
     - /var/run/docker.sock
   allow_host_export: true
-  export_dir: /var/lib/lockai/exports
+  # Leave empty to inherit the daemon's safe DefaultExportDir (<state_dir>/exports).
+  export_dir: ""
 
 network:
   direct_internet: false

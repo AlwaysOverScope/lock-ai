@@ -230,6 +230,21 @@ func (b *Broker) RevokeSessionTokensForSession(sessionID string) {
 	b.tokenMu.Unlock()
 }
 
+// RevokeSessionTokensForSandbox revokes all session tokens bound to sandboxID.
+func (b *Broker) RevokeSessionTokensForSandbox(sandboxID string) {
+	sbID := strings.TrimSpace(sandboxID)
+	if sbID == "" {
+		return
+	}
+	b.tokenMu.Lock()
+	for tok, id := range b.sessionTokens {
+		if id.SandboxID == sbID {
+			delete(b.sessionTokens, tok)
+		}
+	}
+	b.tokenMu.Unlock()
+}
+
 // ResolveSessionToken validates a cryptographic session token and returns its
 // canonical SessionIdentity. Used by the broker and EgressProxy (proxy.sock).
 func (b *Broker) ResolveSessionToken(token string) (SessionIdentity, bool) {
@@ -368,13 +383,7 @@ func (b *Broker) ClearSandbox(sbID string) {
 		b.rateLimiter.Delete(sbID)
 	}
 
-	b.tokenMu.Lock()
-	for tok, id := range b.sessionTokens {
-		if id.SandboxID == sbID {
-			delete(b.sessionTokens, tok)
-		}
-	}
-	b.tokenMu.Unlock()
+	b.RevokeSessionTokensForSandbox(sbID)
 }
 
 // EmittedOutputs returns deep copies of all emitted outputs recorded for
@@ -708,21 +717,50 @@ func (b *Broker) handleCapabilityCall(ctx context.Context, env protocol.Envelope
 	}
 
 	// Enforce capability policy BEFORE invoking any built-in or external plugin.
-	// If capName resolves to a registered plugin tool, evaluate BOTH the canonical
-	// "plugin.<name>" capability and the unprefixed alias so calling an unprefixed
-	// alias can NEVER bypass deny: ["plugin.*"] or require_approval: ["plugin.*"].
+	// Reject any plugin capability whose stripped name falls in a reserved built-in
+	// namespace (defense-in-depth). For valid plugin tools, evaluate BOTH the
+	// canonical "plugin.<name>" capability and the unprefixed alias so calling an
+	// unprefixed alias can NEVER bypass deny: ["plugin.*"] or require_approval: ["plugin.*"].
 	var capDec policy.Decision
-	if !isBuiltinCapability(capName) && b.plugins != nil {
-		if _, _, found := b.plugins.LookupTool(capName); found {
-			lower := strings.ToLower(capName)
-			unprefixed := strings.TrimPrefix(lower, "plugin.")
-			canonical := "plugin." + unprefixed
-			canonDec := b.engine.CheckCapability(env.SandboxID, env.SessionID, role, canonical)
-			if unprefixed != "" && unprefixed != canonical {
-				aliasDec := b.engine.CheckCapability(env.SandboxID, env.SessionID, role, unprefixed)
-				capDec = combinePluginCapabilityDecisions(canonDec, aliasDec)
+	if !isBuiltinCapability(capName) {
+		lower := strings.ToLower(capName)
+		if strings.HasPrefix(lower, "plugin.") && requests.IsReservedPluginToolNamespace(lower) {
+			b.recordAudit(policy.AuditEvent{
+				SandboxID: env.SandboxID,
+				SessionID: env.SessionID,
+				Actor:     role,
+				Action:    "capability.check",
+				Target:    lower,
+				Decision:  policy.AuditDecisionDeny,
+				Reason:    fmt.Sprintf("plugin capability %q uses reserved built-in namespace", capName),
+			})
+			return errorResponse(env.ID, protocol.ErrCodePolicyDenied, fmt.Sprintf("plugin capability %q uses reserved built-in namespace", capName), elapsed())
+		}
+		if b.plugins != nil {
+			if _, toolDef, found := b.plugins.LookupTool(capName); found {
+				unprefixed := strings.TrimPrefix(lower, "plugin.")
+				if unprefixed == "" || requests.IsReservedPluginToolNamespace(lower) || (toolDef != nil && requests.IsReservedPluginToolNamespace(toolDef.Name)) {
+					b.recordAudit(policy.AuditEvent{
+						SandboxID: env.SandboxID,
+						SessionID: env.SessionID,
+						Actor:     role,
+						Action:    "capability.check",
+						Target:    lower,
+						Decision:  policy.AuditDecisionDeny,
+						Reason:    fmt.Sprintf("plugin tool %q uses reserved built-in namespace", capName),
+					})
+					return errorResponse(env.ID, protocol.ErrCodePolicyDenied, fmt.Sprintf("plugin tool %q uses reserved built-in namespace", capName), elapsed())
+				}
+				canonical := "plugin." + unprefixed
+				canonDec := b.engine.CheckCapability(env.SandboxID, env.SessionID, role, canonical)
+				if unprefixed != "" && unprefixed != canonical {
+					aliasDec := b.engine.CheckCapability(env.SandboxID, env.SessionID, role, unprefixed)
+					capDec = combinePluginCapabilityDecisions(canonDec, aliasDec)
+				} else {
+					capDec = canonDec
+				}
 			} else {
-				capDec = canonDec
+				capDec = b.engine.CheckCapability(env.SandboxID, env.SessionID, role, capName)
 			}
 		} else {
 			capDec = b.engine.CheckCapability(env.SandboxID, env.SessionID, role, capName)
@@ -1078,9 +1116,13 @@ func (b *Broker) handleBusList(env protocol.Envelope, start time.Time) protocol.
 
 // listCapabilitiesForSession enumerates built-in + plugin capabilities and
 // annotates each with whether it is currently allowed for (sessionID, role),
+// mirroring handleCapabilityCall's canonical+alias evaluation for plugin tools
 // without polluting the security audit log.
 func (b *Broker) listCapabilitiesForSession(sessionID, role string) []protocol.CapabilityDescriptor {
-	descs := builtinCapabilityDescriptors()
+	builtins := builtinCapabilityDescriptors()
+	descs := make([]protocol.CapabilityDescriptor, 0, len(builtins))
+	descs = append(descs, builtins...)
+	builtinCount := len(descs)
 	if b.plugins != nil {
 		descs = append(descs, b.plugins.ListTools()...)
 	}
@@ -1090,7 +1132,24 @@ func (b *Broker) listCapabilitiesForSession(sessionID, role string) []protocol.C
 	now := time.Now().UTC()
 
 	for i := range descs {
-		descs[i].Allowed = evalCapabilityReadOnly(pol, grants, now, sessionID, role, descs[i].Name)
+		if i < builtinCount || isBuiltinCapability(descs[i].Name) {
+			descs[i].Allowed = evalCapabilityDecisionReadOnly(pol, grants, now, sessionID, role, descs[i].Name).Allowed
+			continue
+		}
+		lower := strings.ToLower(strings.TrimSpace(descs[i].Name))
+		unprefixed := strings.TrimPrefix(lower, "plugin.")
+		if unprefixed == "" || requests.IsReservedPluginToolNamespace(lower) {
+			descs[i].Allowed = false
+			continue
+		}
+		canonical := "plugin." + unprefixed
+		canonDec := evalCapabilityDecisionReadOnly(pol, grants, now, sessionID, role, canonical)
+		if unprefixed != "" && unprefixed != canonical {
+			aliasDec := evalCapabilityDecisionReadOnly(pol, grants, now, sessionID, role, unprefixed)
+			descs[i].Allowed = combinePluginCapabilityDecisions(canonDec, aliasDec).Allowed
+		} else {
+			descs[i].Allowed = canonDec.Allowed
+		}
 	}
 	return descs
 }
@@ -1098,14 +1157,22 @@ func (b *Broker) listCapabilitiesForSession(sessionID, role string) []protocol.C
 // evalCapabilityReadOnly mirrors policy.Engine.CheckCapability precedence
 // without writing synthetic check events to the audit log.
 func evalCapabilityReadOnly(pol policy.Policy, grants []policy.TempGrant, now time.Time, sessionID, role, capability string) bool {
+	return evalCapabilityDecisionReadOnly(pol, grants, now, sessionID, role, capability).Allowed
+}
+
+func evalCapabilityDecisionReadOnly(pol policy.Policy, grants []policy.TempGrant, now time.Time, sessionID, role, capability string) policy.Decision {
 	norm := strings.ToLower(strings.TrimSpace(capability))
 	if norm == "" {
-		return false
+		return policy.Decision{Allowed: false, Reason: "empty capability name"}
 	}
 
 	for _, pat := range pol.Capabilities.Deny {
 		if policy.MatchCapability(pat, norm) {
-			return false
+			return policy.Decision{
+				Allowed:     false,
+				Reason:      fmt.Sprintf("capability %q is denied by policy", norm),
+				MatchedRule: "capabilities.deny:" + pat,
+			}
 		}
 	}
 
@@ -1121,25 +1188,38 @@ func evalCapabilityReadOnly(pol policy.Policy, grants []policy.TempGrant, now ti
 		if ov := pol.SessionOverrides[k]; ov != nil {
 			for _, pat := range ov.DenyCapabilities {
 				if policy.MatchCapability(pat, norm) {
-					return false
+					return policy.Decision{
+						Allowed:     false,
+						Reason:      fmt.Sprintf("capability %q is denied by session override %q", norm, k),
+						MatchedRule: fmt.Sprintf("session_overrides.%s.deny_capabilities:%s", k, pat),
+					}
 				}
 			}
 		}
 	}
 
 	for _, g := range grants {
-		if g.Kind != policy.GrantKindCapability || g.IsExpired(now) {
+		if g.Kind != policy.GrantKindCapability || g.IsExpired(now) || policy.ValidateGrant(g) != nil {
 			continue
 		}
 		applies := g.Scope == "" || g.Scope == policy.GrantScopeSandbox || (g.Scope == policy.GrantScopeSession && sessionID != "" && g.SessionID == sessionID)
 		if applies && policy.MatchCapability(g.Target, norm) {
-			return true
+			return policy.Decision{
+				Allowed:     true,
+				Reason:      fmt.Sprintf("allowed by live temporary grant %s", g.ID),
+				MatchedRule: "temp_grant:" + g.ID,
+			}
 		}
 	}
 
 	for _, pat := range pol.Capabilities.RequireApproval {
 		if policy.MatchCapability(pat, norm) {
-			return false
+			return policy.Decision{
+				Allowed:         false,
+				Reason:          fmt.Sprintf("capability %q requires operator approval", norm),
+				MatchedRule:     "capabilities.require_approval:" + pat,
+				RequireApproval: true,
+			}
 		}
 	}
 
@@ -1147,7 +1227,11 @@ func evalCapabilityReadOnly(pol policy.Policy, grants []policy.TempGrant, now ti
 		if ov := pol.SessionOverrides[k]; ov != nil {
 			for _, pat := range ov.AllowCapabilities {
 				if policy.MatchCapability(pat, norm) {
-					return true
+					return policy.Decision{
+						Allowed:     true,
+						Reason:      fmt.Sprintf("allowed by session override %q", k),
+						MatchedRule: fmt.Sprintf("session_overrides.%s.allow_capabilities:%s", k, pat),
+					}
 				}
 			}
 		}
@@ -1155,11 +1239,27 @@ func evalCapabilityReadOnly(pol policy.Policy, grants []policy.TempGrant, now ti
 
 	for _, pat := range pol.Capabilities.Allow {
 		if policy.MatchCapability(pat, norm) {
-			return true
+			return policy.Decision{
+				Allowed:     true,
+				Reason:      fmt.Sprintf("allowed by capability rule %q", pat),
+				MatchedRule: "capabilities.allow:" + pat,
+			}
 		}
 	}
 
-	return pol.DefaultAction == "allow"
+	if pol.DefaultAction == "allow" {
+		return policy.Decision{
+			Allowed:     true,
+			Reason:      "allowed by policy default_action",
+			MatchedRule: "default_action",
+		}
+	}
+
+	return policy.Decision{
+		Allowed:     false,
+		Reason:      fmt.Sprintf("capability %q is not in allowlist (default deny)", norm),
+		MatchedRule: "default_deny",
+	}
 }
 
 func (b *Broker) allowRate(sandboxID string) bool {

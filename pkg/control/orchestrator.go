@@ -910,6 +910,19 @@ func (o *Orchestrator) CheckpointSandbox(ctx context.Context, id, name string) (
 	return resolved, nil
 }
 
+// stopAllSessionsForSandbox synchronously revokes all broker session tokens
+// for sbID and stops every running session in the sandbox so stopped sessions
+// cannot reuse their credentials while or after control returns.
+func (o *Orchestrator) stopAllSessionsForSandbox(sb *ManagedSandbox, sbID string) {
+	if sb != nil && sb.Broker != nil {
+		sb.Broker.RevokeSessionTokensForSandbox(sbID)
+	}
+	o.sessions.StopAllForSandbox(sbID)
+	if sb != nil && sb.Broker != nil {
+		sb.Broker.RevokeSessionTokensForSandbox(sbID)
+	}
+}
+
 // RestoreSandbox stops active sessions and restores a sandbox's workspace to a named checkpoint.
 func (o *Orchestrator) RestoreSandbox(ctx context.Context, id, name string) error {
 	sb, ok := o.GetSandbox(id)
@@ -920,7 +933,7 @@ func (o *Orchestrator) RestoreSandbox(ctx context.Context, id, name string) erro
 	sbID := sb.Info.ID
 	sb.mu.RUnlock()
 
-	o.sessions.StopAllForSandbox(sbID)
+	o.stopAllSessionsForSandbox(sb, sbID)
 
 	sb.mu.Lock()
 	err := sb.Driver.Restore(ctx, sb.Info, name)
@@ -948,7 +961,7 @@ func (o *Orchestrator) ResetSandbox(ctx context.Context, id string) error {
 	sbID := sb.Info.ID
 	sb.mu.RUnlock()
 
-	o.sessions.StopAllForSandbox(sbID)
+	o.stopAllSessionsForSandbox(sb, sbID)
 
 	sb.mu.Lock()
 	err := sb.Driver.Reset(ctx, sb.Info, sb.Spec)
@@ -1012,7 +1025,7 @@ func (o *Orchestrator) DestroySandbox(ctx context.Context, id string) error {
 	delete(o.sandboxes, sbID)
 	o.mu.Unlock()
 
-	o.sessions.StopAllForSandbox(sbID)
+	o.stopAllSessionsForSandbox(sb, sbID)
 
 	if sb.Cancel != nil {
 		sb.Cancel()

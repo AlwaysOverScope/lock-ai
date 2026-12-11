@@ -802,3 +802,91 @@ func TestSecurityRound4ExportDirAndPolicyPathExtensions(t *testing.T) {
 		}
 	}
 }
+
+func TestSecurityRound5OriginSchemeAndSyncTokenRevocation(t *testing.T) {
+	orch, _, ts := newTestControlServer(t, "")
+
+	// 1. Cross-scheme Origin (https:// against http:// server) MUST be rejected with 403,
+	//    even if the client spoofs X-Forwarded-Proto: https.
+	httpsOrigin := strings.Replace(ts.URL, "http://", "https://", 1)
+	for _, spoofProto := range []string{"", "https"} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/plugins", strings.NewReader(`{}`))
+		req.Header.Set("Origin", httpsOrigin)
+		req.Header.Set("Content-Type", "application/json")
+		if spoofProto != "" {
+			req.Header.Set("X-Forwarded-Proto", spoofProto)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("CRITICAL: cross-scheme Origin %q (X-Forwarded-Proto=%q) was NOT rejected! status=%d", httpsOrigin, spoofProto, resp.StatusCode)
+		}
+	}
+
+	// 2. RestoreSandbox and ResetSandbox MUST synchronously revoke broker session tokens.
+	sbID := "sb-r5-tokens"
+	wm := runtime.NewWorkspaceManager(orch.Config().StateDir, sbID)
+	if err := wm.Init(); err != nil {
+		t.Fatalf("wm.Init: %v", err)
+	}
+	if _, err := wm.Checkpoint("snap-r5"); err != nil {
+		t.Fatalf("wm.Checkpoint: %v", err)
+	}
+	brk := broker.New(broker.Config{
+		PinnedSandboxID:     sbID,
+		RequireSessionToken: true,
+		Engine:              policy.NewEngine(policy.DefaultPolicy(), orch.Audit()),
+	})
+	orch.mu.Lock()
+	orch.sandboxes[sbID] = &ManagedSandbox{
+		Info: &runtime.SandboxInfo{
+			ID:           sbID,
+			Name:         sbID,
+			WorkspaceDir: wm.WorkspaceDir,
+		},
+		Driver: runtime.NewBwrapDriver(),
+		Policy: brk.Engine(),
+		Broker: brk,
+	}
+	orch.mu.Unlock()
+	defer func() {
+		orch.mu.Lock()
+		delete(orch.sandboxes, sbID)
+		orch.mu.Unlock()
+	}()
+
+	brk.RegisterSessionToken("tok-restore-1", broker.SessionIdentity{
+		SandboxID: sbID,
+		SessionID: "sess-1",
+		AgentName: "agent-1",
+		Role:      "coder",
+	})
+	if _, ok := brk.ResolveSessionToken("tok-restore-1"); !ok {
+		t.Fatalf("expected tok-restore-1 valid before RestoreSandbox")
+	}
+	if err := orch.RestoreSandbox(context.Background(), sbID, "snap-r5"); err != nil {
+		t.Fatalf("RestoreSandbox: %v", err)
+	}
+	if _, ok := brk.ResolveSessionToken("tok-restore-1"); ok {
+		t.Fatalf("CRITICAL: tok-restore-1 still valid immediately after RestoreSandbox")
+	}
+
+	brk.RegisterSessionToken("tok-reset-1", broker.SessionIdentity{
+		SandboxID: sbID,
+		SessionID: "sess-2",
+		AgentName: "agent-2",
+		Role:      "coder",
+	})
+	if _, ok := brk.ResolveSessionToken("tok-reset-1"); !ok {
+		t.Fatalf("expected tok-reset-1 valid before ResetSandbox")
+	}
+	if err := orch.ResetSandbox(context.Background(), sbID); err != nil {
+		t.Fatalf("ResetSandbox: %v", err)
+	}
+	if _, ok := brk.ResolveSessionToken("tok-reset-1"); ok {
+		t.Fatalf("CRITICAL: tok-reset-1 still valid immediately after ResetSandbox")
+	}
+}

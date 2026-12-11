@@ -19,6 +19,8 @@ var ErrCriticalPolicyBlocked = errors.New("policy update blocked by prover: crit
 
 var (
 	policyPrefixCGNAT      = netip.MustParsePrefix("100.64.0.0/10")
+	policyPrefixThisNet    = netip.MustParsePrefix("0.0.0.0/8")
+	policyPrefixBroadcast  = netip.MustParsePrefix("255.255.255.255/32")
 	policyPrefixBenchmark  = netip.MustParsePrefix("198.18.0.0/15")
 	policyPrefixNAT64Well  = netip.MustParsePrefix("64:ff9b::/96")
 	policyPrefixNAT64Local = netip.MustParsePrefix("64:ff9b:1::/48")
@@ -1054,14 +1056,23 @@ func parseLiteralIP(host string) (netip.Addr, bool) {
 }
 
 func isPrivateOrLoopbackIPAddr(ip netip.Addr) bool {
-	if !ip.IsValid() {
+	if !ip.IsValid() || ip.Zone() != "" {
 		return true
 	}
 	ip = ip.Unmap()
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+	if ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified() {
 		return true
 	}
-	if ip.Is4() && (policyPrefixCGNAT.Contains(ip) || policyPrefixBenchmark.Contains(ip)) {
+	if ip.Is4() && (policyPrefixCGNAT.Contains(ip) ||
+		policyPrefixThisNet.Contains(ip) ||
+		policyPrefixBroadcast.Contains(ip) ||
+		policyPrefixBenchmark.Contains(ip)) {
 		return true
 	}
 	if ip.Is6() && (policyPrefixNAT64Well.Contains(ip) ||

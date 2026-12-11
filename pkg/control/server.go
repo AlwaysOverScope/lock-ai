@@ -244,8 +244,11 @@ func originMatchesRequestHost(originURL *url.URL, r *http.Request) bool {
 		return false
 	}
 	reqScheme := "http"
-	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+	if r.TLS != nil {
 		reqScheme = "https"
+	}
+	if !strings.EqualFold(originURL.Scheme, reqScheme) {
+		return false
 	}
 	oh, op := normalizeHostPortWithDefault(originURL.Host, originURL.Scheme)
 	rh, rp := normalizeHostPortWithDefault(r.Host, reqScheme)

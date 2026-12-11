@@ -5,7 +5,7 @@ use std::ffi::{c_char, c_int, c_ulong, c_void, CString};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -23,6 +23,7 @@ const O_NONBLOCK: c_int = 0o4000;
 const EINTR: i32 = 4;
 const ECHILD: i32 = 10;
 const EBUSY: i32 = 16;
+const EINVAL: i32 = 22;
 
 const WNOHANG: c_int = 1;
 
@@ -283,7 +284,104 @@ pub fn terminate_all_children() {
 // Virtual filesystem mounts for PID 1 MicroVM boot
 // ---------------------------------------------------------------------------
 
-fn mount_fs(source: &str, target: &str, fstype: &str, flags: c_ulong, data: Option<&str>) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MountSpec {
+    source: &'static str,
+    target: &'static str,
+    fstype: &'static str,
+    flags: c_ulong,
+    data: Option<&'static str>,
+    fallback_on_einval: bool,
+}
+
+const VIRTUAL_MOUNTS: &[MountSpec] = &[
+    MountSpec {
+        source: "proc",
+        target: "/proc",
+        fstype: "proc",
+        flags: MS_NOSUID | MS_NODEV | MS_NOEXEC,
+        data: Some("hidepid=2"),
+        fallback_on_einval: true,
+    },
+    MountSpec {
+        source: "sysfs",
+        target: "/sys",
+        fstype: "sysfs",
+        flags: MS_NOSUID | MS_NODEV | MS_NOEXEC,
+        data: None,
+        fallback_on_einval: false,
+    },
+    MountSpec {
+        source: "devtmpfs",
+        target: "/dev",
+        fstype: "devtmpfs",
+        flags: MS_NOSUID | MS_NOEXEC,
+        data: None,
+        fallback_on_einval: false,
+    },
+    MountSpec {
+        source: "devpts",
+        target: "/dev/pts",
+        fstype: "devpts",
+        flags: MS_NOSUID | MS_NOEXEC,
+        data: Some("gid=5,mode=0620,ptmxmode=0666"),
+        fallback_on_einval: false,
+    },
+    MountSpec {
+        source: "tmpfs",
+        target: "/tmp",
+        fstype: "tmpfs",
+        flags: MS_NOSUID | MS_NODEV | MS_NOEXEC,
+        data: Some("mode=1777,size=64M"),
+        fallback_on_einval: false,
+    },
+    MountSpec {
+        source: "tmpfs",
+        target: "/run",
+        fstype: "tmpfs",
+        flags: MS_NOSUID | MS_NODEV | MS_NOEXEC,
+        data: Some("mode=0755,size=16M"),
+        fallback_on_einval: false,
+    },
+];
+
+/// Returns `true` if `path` is an existing directory whose device ID (`st_dev`)
+/// differs from its parent directory, indicating a filesystem is already mounted there.
+pub fn is_mountpoint(path: &Path) -> bool {
+    if path == Path::new("/") {
+        return true;
+    }
+    let Some(raw_parent) = path.parent() else {
+        return false;
+    };
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    let Ok(parent_meta) = fs::symlink_metadata(parent) else {
+        return false;
+    };
+    meta.dev() != parent_meta.dev()
+}
+
+fn mount_fs(
+    source: &str,
+    target: &str,
+    fstype: &str,
+    flags: c_ulong,
+    data: Option<&str>,
+    fallback_on_einval: bool,
+) {
+    if is_mountpoint(Path::new(target)) {
+        return;
+    }
     if let Err(e) = fs::create_dir_all(target) {
         eprintln!(
             "locksh-guestd: warning: mkdir {} failed: {}",
@@ -301,6 +399,27 @@ fn mount_fs(source: &str, target: &str, fstype: &str, flags: c_ulong, data: Opti
     let rc = unsafe { mount(c_src.as_ptr(), c_tgt.as_ptr(), c_fs.as_ptr(), flags, data_ptr) };
     if rc != 0 {
         let err = io::Error::last_os_error();
+        if fallback_on_einval && data.is_some() && err.raw_os_error() == Some(EINVAL) {
+            let fb_rc = unsafe {
+                mount(
+                    c_src.as_ptr(),
+                    c_tgt.as_ptr(),
+                    c_fs.as_ptr(),
+                    flags,
+                    ptr::null(),
+                )
+            };
+            if fb_rc != 0 {
+                let fb_err = io::Error::last_os_error();
+                if fb_err.raw_os_error() != Some(EBUSY) {
+                    eprintln!(
+                        "locksh-guestd: warning: mount {} ({}) on {} failed (fallback): {}",
+                        source, fstype, target, fb_err
+                    );
+                }
+            }
+            return;
+        }
         if err.raw_os_error() != Some(EBUSY) {
             eprintln!(
                 "locksh-guestd: warning: mount {} ({}) on {} failed: {}",
@@ -316,37 +435,32 @@ fn is_block_device(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Mounts minimal virtual filesystems for MicroVM PID 1:
+/// Mounts minimal hardened virtual filesystems for MicroVM PID 1:
 /// `/proc`, `/sys`, `/dev`, `/dev/pts`, `/tmp`, `/run`, and `/workspace` (from `/dev/vdb` if present).
+/// Paths that are already mountpoints (e.g. pre-mounted by `/sbin/init`) are skipped so
+/// PID 1 never stacks duplicate or weaker mounts on top of existing ones.
 pub fn mount_virtual_filesystems() {
-    mount_fs("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, None);
-    mount_fs("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, None);
-    mount_fs("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, None);
-    mount_fs(
-        "devpts",
-        "/dev/pts",
-        "devpts",
-        MS_NOSUID | MS_NOEXEC,
-        Some("gid=5,mode=0620,ptmxmode=0666"),
-    );
-    mount_fs(
-        "tmpfs",
-        "/tmp",
-        "tmpfs",
-        MS_NOSUID | MS_NODEV,
-        Some("mode=1777,size=64M"),
-    );
-    mount_fs(
-        "tmpfs",
-        "/run",
-        "tmpfs",
-        MS_NOSUID | MS_NODEV,
-        Some("mode=0755,size=16M"),
-    );
+    for spec in VIRTUAL_MOUNTS {
+        mount_fs(
+            spec.source,
+            spec.target,
+            spec.fstype,
+            spec.flags,
+            spec.data,
+            spec.fallback_on_einval,
+        );
+    }
 
     let _ = fs::create_dir_all("/workspace");
     if is_block_device(Path::new("/dev/vdb")) {
-        mount_fs("/dev/vdb", "/workspace", "ext4", MS_NOSUID | MS_NODEV, None);
+        mount_fs(
+            "/dev/vdb",
+            "/workspace",
+            "ext4",
+            MS_NOSUID | MS_NODEV,
+            None,
+            false,
+        );
     }
 }
 
@@ -463,5 +577,55 @@ mod tests {
     #[test]
     fn test_reboot_constant() {
         assert_eq!(LINUX_REBOOT_CMD_POWER_OFF as u32, 0x4321_FEDC);
+    }
+
+    #[test]
+    fn test_is_mountpoint_detection() {
+        assert!(is_mountpoint(Path::new("/")));
+        assert!(is_mountpoint(Path::new("/proc")));
+
+        let base = std::env::temp_dir().join(format!(
+            "locksh-guestd-mp-test-{}",
+            std::process::id()
+        ));
+        let child = base.join("subdir");
+        fs::create_dir_all(&child).expect("create temp dirs");
+
+        // Regular subdirectory shares st_dev with its parent -> not a mountpoint.
+        assert!(!is_mountpoint(&child));
+        // Non-existent path -> not a mountpoint.
+        assert!(!is_mountpoint(&base.join("does-not-exist")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_virtual_mount_hardening_flags() {
+        let find = |target: &str| {
+            VIRTUAL_MOUNTS
+                .iter()
+                .find(|m| m.target == target)
+                .unwrap_or_else(|| panic!("missing virtual mount spec for {}", target))
+        };
+
+        let proc_m = find("/proc");
+        assert_eq!(proc_m.flags, MS_NOSUID | MS_NODEV | MS_NOEXEC);
+        assert_eq!(proc_m.data, Some("hidepid=2"));
+        assert!(proc_m.fallback_on_einval);
+
+        let sys_m = find("/sys");
+        assert_eq!(sys_m.flags, MS_NOSUID | MS_NODEV | MS_NOEXEC);
+
+        let dev_m = find("/dev");
+        assert_eq!(dev_m.flags, MS_NOSUID | MS_NOEXEC);
+
+        let devpts_m = find("/dev/pts");
+        assert_eq!(devpts_m.flags, MS_NOSUID | MS_NOEXEC);
+
+        let tmp_m = find("/tmp");
+        assert_eq!(tmp_m.flags, MS_NOSUID | MS_NODEV | MS_NOEXEC);
+
+        let run_m = find("/run");
+        assert_eq!(run_m.flags, MS_NOSUID | MS_NODEV | MS_NOEXEC);
     }
 }

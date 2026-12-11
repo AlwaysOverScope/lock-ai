@@ -1014,3 +1014,46 @@ func TestSecurityRound4PluginReservedNamespacesRejected(t *testing.T) {
 		t.Fatalf("expected non-reserved plugin tool names accepted, got %v", err)
 	}
 }
+
+func TestSecurityRound5PluginDoublePrefixWildcardsAndEmptySegmentsRejected(t *testing.T) {
+	reg := NewPluginRegistry()
+
+	for _, badTool := range []string{
+		"plugin.plugin.bus.x",
+		"plugin.plugin.session.info",
+		"plugin.plugin.foo",
+		"plugin.plugin",
+		"plugin",
+		"plugin.",
+		"plugin..foo",
+		".foo",
+		"foo.",
+		"foo..bar",
+		"ext.*",
+		"ext.tool?",
+		"ext.tool name",
+		" ext.tool",
+		"ext.tool\t",
+	} {
+		if _, err := reg.Register(PluginManifest{
+			ID:       "r5-bad-plugin",
+			Kind:     PluginKindHTTP,
+			Endpoint: "http://127.0.0.1:18083",
+			Enabled:  true,
+			Tools:    []PluginToolDef{{Name: badTool}},
+		}); err == nil {
+			t.Fatalf("expected PluginRegistry.Register to reject malformed/double-prefixed tool name %q", badTool)
+		}
+	}
+
+	for _, reserved := range []string{"plugin.plugin.bus.x", "plugin.bus.x", "bus.x", "plugin.", "plugin"} {
+		if !IsReservedPluginToolNamespace(reserved) {
+			t.Fatalf("expected IsReservedPluginToolNamespace(%q) == true", reserved)
+		}
+	}
+	for _, allowed := range []string{"ext.echo_tool", "plugin.ext.echo_tool", "sql_query", "plugin.sql_query"} {
+		if IsReservedPluginToolNamespace(allowed) {
+			t.Fatalf("expected IsReservedPluginToolNamespace(%q) == false", allowed)
+		}
+	}
+}
