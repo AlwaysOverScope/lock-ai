@@ -1031,3 +1031,30 @@ func TestSecurityRound4PrivateIPProverAndGrantValidation(t *testing.T) {
 		t.Fatalf("expected AddGrantChecked to accept 127.0.0.1 when AllowPrivateIPs=true, got %v", err)
 	}
 }
+
+func TestSecurityRound5IPRangeAlignmentWithNetguard(t *testing.T) {
+	pol := DefaultPolicy()
+	pol.Network.DirectInternet = true
+	pol.Network.AllowPrivateIPs = false
+	eng := NewEngine(pol, nil)
+
+	for _, blockedIP := range []string{
+		"0.0.0.0",
+		"0.1.2.3",
+		"224.0.0.1",
+		"239.255.255.250",
+		"255.255.255.255",
+		"ff02::1",
+	} {
+		if dec := eng.CheckDomain("sb-r5", "s1", "coder", blockedIP, "GET"); dec.Allowed {
+			t.Fatalf("expected special/multicast/broadcast IP %q blocked when AllowPrivateIPs=false, got %+v", blockedIP, dec)
+		}
+		if err := ValidateGrant(TempGrant{Kind: GrantKindDomain, Target: blockedIP}); err == nil {
+			t.Fatalf("expected ValidateGrant to reject special/multicast/broadcast IP %q", blockedIP)
+		}
+	}
+
+	if dec := eng.CheckDomain("sb-r5", "s1", "coder", "93.184.216.34", "GET"); !dec.Allowed {
+		t.Fatalf("expected public IP 93.184.216.34 allowed under DirectInternet=true, got %+v", dec)
+	}
+}

@@ -2216,3 +2216,127 @@ func TestSecurityRound4PluginAliasBypassBranchConfigAndCrossPortRedirect(t *test
 		t.Fatalf("CRITICAL: cross-port redirect leaked auth headers! Authorization=%q Cookie=%q", targetSawAuth, targetSawCookie)
 	}
 }
+
+func TestSecurityRound5ReservedPluginBypassAndCapabilityListParity(t *testing.T) {
+	pluginHits := 0
+	plugSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pluginHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"ran":true}}`))
+	}))
+	defer plugSrv.Close()
+
+	plugins := requests.NewPluginRegistry()
+	// 1. Double-prefixed / malformed plugin tool names MUST be rejected at registration time.
+	for _, badTool := range []string{"plugin.plugin.bus.x", "plugin..foo", "ext.*", "ext.tool?"} {
+		if _, err := plugins.Register(requests.PluginManifest{
+			ID:       "r5-bad",
+			Kind:     requests.PluginKindHTTP,
+			Endpoint: plugSrv.URL,
+			Enabled:  true,
+			Tools:    []requests.PluginToolDef{{Name: badTool}},
+		}); err == nil {
+			t.Fatalf("expected registration of %q to be rejected", badTool)
+		}
+	}
+
+	// Register a valid plugin tool for capability.list parity tests.
+	if _, err := plugins.Register(requests.PluginManifest{
+		ID:       "r5-ext",
+		Name:     "R5 Ext",
+		Kind:     requests.PluginKindHTTP,
+		Endpoint: plugSrv.URL,
+		Enabled:  true,
+		Tools:    []requests.PluginToolDef{{Name: "ext.echo_tool", Description: "Safe ext tool"}},
+	}); err != nil {
+		t.Fatalf("Register valid plugin: %v", err)
+	}
+
+	// 2. Under DefaultPolicy() AND even with allow:["plugin.*","bus.*"], handleCapabilityCall
+	//    MUST deny reserved-namespace plugin calls (defense-in-depth).
+	for _, pol := range []policy.Policy{
+		policy.DefaultPolicy(),
+		func() policy.Policy {
+			p := policy.DefaultPolicy()
+			p.Capabilities.Allow = append(p.Capabilities.Allow, "plugin.*")
+			return p
+		}(),
+	} {
+		brk := New(Config{
+			PinnedSandboxID: "sb-r5-reserved",
+			Engine:          policy.NewEngine(pol, nil),
+			Plugins:         plugins,
+		})
+		for _, capName := range []string{"plugin.plugin.bus.x", "plugin.bus.x", "plugin.session.info", "plugin.request.submit"} {
+			resp := brk.HandleEnvelope(context.Background(), protocol.Envelope{
+				ID:        "r5-call-" + capName,
+				Type:      protocol.MsgCapabilityCall,
+				SandboxID: "sb-r5-reserved",
+				SessionID: "s1",
+				Payload:   mustMarshal(t, protocol.CapabilityCallPayload{Capability: capName}),
+			})
+			if resp.OK || resp.ErrorCode != protocol.ErrCodePolicyDenied {
+				t.Fatalf("expected reserved plugin capability %q denied, got ok=%v code=%s err=%s", capName, resp.OK, resp.ErrorCode, resp.Error)
+			}
+		}
+	}
+	if pluginHits != 0 {
+		t.Fatalf("expected 0 plugin server invocations for denied reserved calls, got %d", pluginHits)
+	}
+
+	// 3. listCapabilitiesForSession mirrors canonical+alias evaluation for plugin tools.
+	findListedAllowed := func(t *testing.T, brk *Broker, target string) bool {
+		t.Helper()
+		resp := brk.HandleEnvelope(context.Background(), protocol.Envelope{
+			ID:        "r5-list",
+			Type:      protocol.MsgCapabilityList,
+			SandboxID: "sb-r5-list",
+			SessionID: "s1",
+		})
+		if !resp.OK {
+			t.Fatalf("capability.list failed: %s", resp.Error)
+		}
+		var list protocol.CapabilityListResponse
+		if err := json.Unmarshal(resp.Payload, &list); err != nil {
+			t.Fatalf("unmarshal capability.list: %v", err)
+		}
+		for _, c := range list.Capabilities {
+			if c.Name == target {
+				return c.Allowed
+			}
+		}
+		t.Fatalf("capability %q missing from capability.list", target)
+		return false
+	}
+
+	// (a) allow:["ext.*"] + deny:["plugin.*"] -> Allowed=false
+	polDenyCanon := policy.DefaultPolicy()
+	polDenyCanon.Capabilities.Allow = append(polDenyCanon.Capabilities.Allow, "ext.*")
+	polDenyCanon.Capabilities.Deny = append(polDenyCanon.Capabilities.Deny, "plugin.*")
+	if findListedAllowed(t, New(Config{PinnedSandboxID: "sb-r5-list", Engine: policy.NewEngine(polDenyCanon, nil), Plugins: plugins}), "plugin.ext.echo_tool") {
+		t.Fatalf("expected plugin.ext.echo_tool listed Allowed=false when plugin.* is denied")
+	}
+
+	// (b) allow:["plugin.*"] + deny:["ext.echo_tool"] -> Allowed=false
+	polDenyAlias := policy.DefaultPolicy()
+	polDenyAlias.Capabilities.Allow = append(polDenyAlias.Capabilities.Allow, "plugin.*")
+	polDenyAlias.Capabilities.Deny = append(polDenyAlias.Capabilities.Deny, "ext.echo_tool")
+	if findListedAllowed(t, New(Config{PinnedSandboxID: "sb-r5-list", Engine: policy.NewEngine(polDenyAlias, nil), Plugins: plugins}), "plugin.ext.echo_tool") {
+		t.Fatalf("expected plugin.ext.echo_tool listed Allowed=false when unprefixed alias is denied")
+	}
+
+	// (c) allow:["plugin.*"] + require_approval:["ext.echo_tool"] -> Allowed=false
+	polApprAlias := policy.DefaultPolicy()
+	polApprAlias.Capabilities.Allow = append(polApprAlias.Capabilities.Allow, "plugin.*")
+	polApprAlias.Capabilities.RequireApproval = append(polApprAlias.Capabilities.RequireApproval, "ext.echo_tool")
+	if findListedAllowed(t, New(Config{PinnedSandboxID: "sb-r5-list", Engine: policy.NewEngine(polApprAlias, nil), Plugins: plugins}), "plugin.ext.echo_tool") {
+		t.Fatalf("expected plugin.ext.echo_tool listed Allowed=false when unprefixed alias requires approval")
+	}
+
+	// (d) allow:["ext.*"] without deny/require_approval on plugin.* -> Allowed=true
+	polAllowAlias := policy.DefaultPolicy()
+	polAllowAlias.Capabilities.Allow = append(polAllowAlias.Capabilities.Allow, "ext.*")
+	if !findListedAllowed(t, New(Config{PinnedSandboxID: "sb-r5-list", Engine: policy.NewEngine(polAllowAlias, nil), Plugins: plugins}), "plugin.ext.echo_tool") {
+		t.Fatalf("expected plugin.ext.echo_tool listed Allowed=true when unprefixed alias is allowed")
+	}
+}

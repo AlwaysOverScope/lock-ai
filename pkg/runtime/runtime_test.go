@@ -1181,3 +1181,100 @@ func TestSecurityRound4ConfiguredMissingShimFailsClosed(t *testing.T) {
 		t.Fatalf("expected fail-closed error when UseSeccomp=true even if AllowNoShim=true")
 	}
 }
+
+func TestSecurityRound5WorkspaceFIFODoesNotHang(t *testing.T) {
+	tmp := t.TempDir()
+	seedDir := filepath.Join(tmp, "seed")
+	stateDir := filepath.Join(tmp, "state")
+	if err := os.MkdirAll(filepath.Join(seedDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedDir, "ok.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wm := NewWorkspaceManager(stateDir, "sb-r5-fifo")
+	if err := wm.SeedFrom(seedDir); err != nil {
+		t.Fatalf("SeedFrom: %v", err)
+	}
+
+	// Place FIFOs at top-level and nested paths inside the workspace.
+	topFIFO := filepath.Join(wm.WorkspaceDir, "evil.fifo")
+	nestedFIFO := filepath.Join(wm.WorkspaceDir, "sub", "dir.fifo")
+	if err := syscall.Mkfifo(topFIFO, 0o600); err != nil {
+		t.Fatalf("Mkfifo top: %v", err)
+	}
+	if err := syscall.Mkfifo(nestedFIFO, 0o600); err != nil {
+		t.Fatalf("Mkfifo nested: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wm.WorkspaceDir, "added.txt"), []byte("safe\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runWithTimeout := func(name string, fn func() error) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			done <- fn()
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s failed: %v", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("CRITICAL: %s hung on workspace FIFO", name)
+		}
+	}
+
+	runWithTimeout("DiffFiles", func() error {
+		changes, err := wm.DiffFiles()
+		if err != nil {
+			return err
+		}
+		foundAdded := false
+		for _, c := range changes {
+			if c.Path == "added.txt" && c.Status == "added" {
+				foundAdded = true
+			}
+			if strings.HasSuffix(c.Path, ".fifo") {
+				t.Errorf("FIFO %q should be skipped by DiffFiles", c.Path)
+			}
+		}
+		if !foundAdded {
+			t.Errorf("expected added.txt in DiffFiles output, got %+v", changes)
+		}
+		return nil
+	})
+
+	runWithTimeout("Checkpoint", func() error {
+		_, err := wm.Checkpoint("fifo-safe")
+		return err
+	})
+
+	// Directly verify non-blocking directory helpers reject a FIFO at a directory path
+	// immediately instead of blocking for a FIFO writer.
+	runWithTimeout("non-blocking dir helpers on FIFO", func() error {
+		wsRoot, err := os.OpenRoot(wm.WorkspaceDir)
+		if err != nil {
+			return err
+		}
+		defer wsRoot.Close()
+
+		if f, err := openRootDirNonBlocking(wsRoot, "evil.fifo"); err == nil {
+			_ = f.Close()
+			t.Errorf("expected openRootDirNonBlocking on FIFO to fail")
+		}
+		if _, err := rootReadlink(wsRoot, "evil.fifo/child"); err == nil {
+			t.Errorf("expected rootReadlink with FIFO parent to fail")
+		}
+		if err := rootSymlink(wsRoot, "ok.txt", "evil.fifo/child"); err == nil {
+			t.Errorf("expected rootSymlink with FIFO parent to fail")
+		}
+		return nil
+	})
+
+	runWithTimeout("Reset", func() error {
+		return wm.Reset(seedDir)
+	})
+}

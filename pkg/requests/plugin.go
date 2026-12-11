@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/lock-ai/lock-ai/pkg/protocol"
 )
@@ -35,9 +36,11 @@ var (
 	ErrPluginDisabled = errors.New("plugin is disabled")
 
 	// reservedPluginToolNamespaces are built-in capability prefixes that external
-	// plugins may never register tools under (prevents shadowing built-ins or
-	// inheriting built-in allowlist patterns such as bus.*, session.*, request.*).
+	// plugins may never register tools under (prevents shadowing built-ins, nested
+	// plugin.plugin.* prefix stripping tricks, or inheriting built-in allowlist
+	// patterns such as bus.*, session.*, request.*).
 	reservedPluginToolNamespaces = []string{
+		"plugin.",
 		"bus.",
 		"session.",
 		"request.",
@@ -48,6 +51,56 @@ var (
 		"capability.",
 	}
 )
+
+// IsReservedPluginToolNamespace reports whether a plugin tool name (with or without
+// a leading "plugin." prefix) falls in a reserved built-in capability namespace
+// (including nested "plugin.*" prefixes).
+func IsReservedPluginToolNamespace(raw string) bool {
+	name := normalizeToolName(raw)
+	if name == "" {
+		return true
+	}
+	unprefixed := strings.TrimPrefix(name, "plugin.")
+	if unprefixed == "" {
+		return true
+	}
+	for _, ns := range reservedPluginToolNamespaces {
+		if strings.HasPrefix(unprefixed, ns) || unprefixed == strings.TrimSuffix(ns, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidatePluginToolName validates that a plugin tool name contains no wildcards
+// (*, ?), whitespace, NUL bytes, empty dot-separated segments, or reserved
+// built-in capability namespaces (including double "plugin." prefixes).
+func ValidatePluginToolName(raw string) error {
+	if raw == "" {
+		return errors.New("plugin tool name must not be empty")
+	}
+	for _, r := range raw {
+		if r == '*' || r == '?' || r == 0 || unicode.IsSpace(r) {
+			return fmt.Errorf("plugin tool name %q contains disallowed character %q", raw, r)
+		}
+	}
+	name := strings.ToLower(raw)
+	for _, seg := range strings.Split(name, ".") {
+		if seg == "" {
+			return fmt.Errorf("plugin tool name %q must not contain empty segments", raw)
+		}
+	}
+	unprefixed := strings.TrimPrefix(name, "plugin.")
+	if unprefixed == "" {
+		return fmt.Errorf("plugin tool name %q must not be empty after plugin. prefix", raw)
+	}
+	for _, ns := range reservedPluginToolNamespaces {
+		if strings.HasPrefix(unprefixed, ns) || unprefixed == strings.TrimSuffix(ns, ".") {
+			return fmt.Errorf("plugin tool %q uses reserved built-in namespace %q", raw, ns)
+		}
+	}
+	return nil
+}
 
 // PluginRegistry manages dynamically registered external-repo plugins and
 // dispatches tool invocations and agent request events over HTTP, Unix sockets,
@@ -403,19 +456,14 @@ func (r *PluginRegistry) registerLocked(cp *PluginManifest, allowOverwrite bool)
 	}
 	mappings := make([]toolMapping, 0, len(cp.Tools))
 	for _, td := range cp.Tools {
-		name := normalizeToolName(td.Name)
-		if name == "" {
+		if td.Name == "" {
 			continue
 		}
+		if err := ValidatePluginToolName(td.Name); err != nil {
+			return nil, err
+		}
+		name := normalizeToolName(td.Name)
 		unprefixed := strings.TrimPrefix(name, "plugin.")
-		if unprefixed == "" {
-			return nil, fmt.Errorf("plugin tool name %q must not be empty after plugin. prefix", td.Name)
-		}
-		for _, ns := range reservedPluginToolNamespaces {
-			if strings.HasPrefix(unprefixed, ns) {
-				return nil, fmt.Errorf("plugin tool %q uses reserved built-in namespace %q", td.Name, ns)
-			}
-		}
 		keys := []string{name}
 		if strings.HasPrefix(name, "plugin.") {
 			keys = append(keys, unprefixed)

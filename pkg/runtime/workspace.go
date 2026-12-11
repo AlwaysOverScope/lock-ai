@@ -36,6 +36,10 @@ const (
 
 	// maxSymlinkHops matches Linux SYMLOOP_MAX to stop symlink loops and deep indirection.
 	maxSymlinkHops = 40
+
+	// maxWalkDepth caps recursive directory traversal depth during workspace
+	// seed, checkpoint, diff, symlink collection, and cleanup operations.
+	maxWalkDepth = 64
 )
 
 // FileChange describes a single workspace modification relative to the clean seed baseline.
@@ -157,26 +161,15 @@ func (w *WorkspaceManager) seedFromLocked(hostDir string) error {
 		return fmt.Errorf("scan seed symlinks: %w", err)
 	}
 
-	err = fs.WalkDir(seedRoot.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if rel == "." {
-			return nil
-		}
-
+	err = walkRootNonBlocking(seedRoot, func(rel string, info os.FileInfo) error {
 		// Exclude .git/hooks entirely to prevent malicious hook execution while preserving .git metadata.
 		if rel == ".git/hooks" || strings.HasPrefix(rel, ".git/hooks/") {
-			if d.IsDir() {
+			if info.IsDir() {
 				return fs.SkipDir
 			}
 			return nil
 		}
 
-		info, err := seedRoot.Lstat(rel)
-		if err != nil {
-			return err
-		}
 		mode := info.Mode()
 
 		switch {
@@ -190,9 +183,10 @@ func (w *WorkspaceManager) seedFromLocked(hostDir string) error {
 		case mode&os.ModeSymlink != 0:
 			target, ok := seedSymlinks[rel]
 			if !ok {
-				target, err = rootReadlink(seedRoot, rel)
-				if err != nil {
-					return err
+				var readErr error
+				target, readErr = rootReadlink(seedRoot, rel)
+				if readErr != nil {
+					return readErr
 				}
 			}
 			// Block absolute symlinks, escaping symlinks, chained relative symlink escapes, and loops.
@@ -269,18 +263,7 @@ func (w *WorkspaceManager) Checkpoint(name string) (string, error) {
 	var totalBytes int64
 	var fileCount int
 
-	walkErr := fs.WalkDir(wsRoot.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if rel == "." {
-			return nil
-		}
-
-		info, err := wsRoot.Lstat(rel)
-		if err != nil {
-			return err
-		}
+	walkErr := walkRootNonBlocking(wsRoot, func(rel string, info os.FileInfo) error {
 		mode := info.Mode()
 
 		// Skip FIFOs, sockets, and device nodes cleanly.
@@ -293,9 +276,10 @@ func (w *WorkspaceManager) Checkpoint(name string) (string, error) {
 			var ok bool
 			linkTarget, ok = wsSymlinks[rel]
 			if !ok {
-				linkTarget, err = rootReadlink(wsRoot, rel)
-				if err != nil {
-					return err
+				var readErr error
+				linkTarget, readErr = rootReadlink(wsRoot, rel)
+				if readErr != nil {
+					return readErr
 				}
 			}
 			// Skip symlinks pointing outside the workspace (including chained relative escapes).
@@ -708,20 +692,13 @@ func scanDirectory(rootDir string) (map[string]fileRecord, error) {
 	out := make(map[string]fileRecord)
 	var totalBytes int64
 	var fileCount int
-	err = fs.WalkDir(r.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if rel == "." || d.IsDir() {
+	err = walkRootNonBlocking(r, func(rel string, info os.FileInfo) error {
+		if info.IsDir() {
 			return nil
 		}
 		fileCount++
 		if fileCount > MaxCheckpointFiles {
 			return fmt.Errorf("workspace scan exceeds max file count (%d)", MaxCheckpointFiles)
-		}
-		info, err := r.Lstat(rel)
-		if err != nil {
-			return err
 		}
 		mode := info.Mode()
 		if mode&os.ModeSymlink != 0 {
@@ -849,7 +826,14 @@ func clearDirContents(dir string) error {
 }
 
 func clearRootContents(r *os.Root) error {
-	dirFile, err := r.Open(".")
+	return clearRootContentsDepth(r, 0)
+}
+
+func clearRootContentsDepth(r *os.Root, depth int) error {
+	if depth > maxWalkDepth {
+		return fmt.Errorf("workspace directory nesting depth exceeds maximum (%d)", maxWalkDepth)
+	}
+	dirFile, err := openRootDirNonBlocking(r, ".")
 	if err != nil {
 		return err
 	}
@@ -877,13 +861,13 @@ func clearRootContents(r *os.Root) error {
 		}
 
 		// Ensure read-only directories created inside sandbox can still be cleaned up
-		// without ever following a symlink on the host filesystem.
+		// without ever following a symlink or blocking on a FIFO.
 		if st.Mode().Perm()&0o700 != 0o700 {
-			if subFile, openErr := r.Open(name); openErr == nil {
+			if subFile, openErr := openRootDirNonBlocking(r, name); openErr == nil {
 				_ = subFile.Chmod(0o755)
 				_ = subFile.Close()
 			} else if errors.Is(openErr, os.ErrPermission) {
-				// Fallback for 0o000 directories where Open() gets EACCES: open with
+				// Fallback for 0o000 directories where OpenFile() gets EACCES: open with
 				// O_PATH|O_NOFOLLOW|O_DIRECTORY relative to r and chmod the pinned fd.
 				_ = rootChmodDirNoFollow(r, name, 0o755)
 			}
@@ -893,7 +877,7 @@ func clearRootContents(r *os.Root) error {
 		if err != nil {
 			return err
 		}
-		subErr := clearRootContents(subRoot)
+		subErr := clearRootContentsDepth(subRoot, depth+1)
 		_ = subRoot.Close()
 		if subErr != nil {
 			return subErr
@@ -905,8 +889,74 @@ func clearRootContents(r *os.Root) error {
 	return nil
 }
 
+func openRootDirNonBlocking(r *os.Root, dir string) (*os.File, error) {
+	f, err := r.OpenFile(dir, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.IsDir() {
+		_ = f.Close()
+		return nil, fmt.Errorf("path %q is not a directory", dir)
+	}
+	return f, nil
+}
+
+// walkRootNonBlocking traverses r recursively in lexical order without following
+// symlinks and without blocking on FIFOs/pipes (opening every directory with
+// O_RDONLY|O_NONBLOCK|O_DIRECTORY, verifying fstat IsDir(), and enforcing maxWalkDepth).
+func walkRootNonBlocking(r *os.Root, fn func(rel string, info os.FileInfo) error) error {
+	var walk func(relDir string, depth int) error
+	walk = func(relDir string, depth int) error {
+		if depth > maxWalkDepth {
+			return fmt.Errorf("workspace directory nesting depth exceeds maximum (%d) at %q", maxWalkDepth, relDir)
+		}
+		dir, err := openRootDirNonBlocking(r, relDir)
+		if err != nil {
+			return err
+		}
+		entries, readErr := dir.ReadDir(-1)
+		_ = dir.Close()
+		if readErr != nil {
+			return readErr
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			return entries[i].Name() < entries[j].Name()
+		})
+		for _, entry := range entries {
+			name := entry.Name()
+			childRel := name
+			if relDir != "." {
+				childRel = relDir + "/" + name
+			}
+			info, err := r.Lstat(childRel)
+			if err != nil {
+				return err
+			}
+			err = fn(childRel, info)
+			if err != nil {
+				if errors.Is(err, fs.SkipDir) && info.IsDir() {
+					continue
+				}
+				return err
+			}
+			if info.IsDir() {
+				if err := walk(childRel, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return walk(".", 0)
+}
+
 func rootChmodDirNoFollow(r *os.Root, name string, mode os.FileMode) error {
-	parent, err := r.Open(".")
+	parent, err := openRootDirNonBlocking(r, ".")
 	if err != nil {
 		return err
 	}
@@ -976,20 +1026,14 @@ func rootMkdirAll(r *os.Root, rel string, perm os.FileMode) error {
 
 func collectRootSymlinks(r *os.Root, excludeGitHooks bool) (map[string]string, error) {
 	symlinks := make(map[string]string)
-	err := fs.WalkDir(r.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if rel == "." {
-			return nil
-		}
+	err := walkRootNonBlocking(r, func(rel string, info os.FileInfo) error {
 		if excludeGitHooks && (rel == ".git/hooks" || strings.HasPrefix(rel, ".git/hooks/")) {
-			if d.IsDir() {
+			if info.IsDir() {
 				return fs.SkipDir
 			}
 			return nil
 		}
-		if d.Type()&fs.ModeSymlink != 0 {
+		if info.Mode()&os.ModeSymlink != 0 {
 			target, err := rootReadlink(r, rel)
 			if err != nil {
 				return err
@@ -1012,7 +1056,7 @@ func splitRootParent(rel string) (parent, base string) {
 
 func rootReadlink(r *os.Root, rel string) (string, error) {
 	parent, base := splitRootParent(rel)
-	dir, err := r.Open(parent)
+	dir, err := openRootDirNonBlocking(r, parent)
 	if err != nil {
 		return "", err
 	}
@@ -1047,7 +1091,7 @@ func rootReadlink(r *os.Root, rel string) (string, error) {
 
 func rootSymlink(r *os.Root, target, rel string) error {
 	parent, base := splitRootParent(rel)
-	dir, err := r.Open(parent)
+	dir, err := openRootDirNonBlocking(r, parent)
 	if err != nil {
 		return err
 	}
